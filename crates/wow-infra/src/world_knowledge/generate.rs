@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::UNIX_EPOCH,
 };
 
@@ -58,19 +60,42 @@ pub fn generate_runtime_asset_manifest(
         },
         map_ids: ids.into_iter().collect(),
     };
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = output.with_extension("json.tmp");
-    fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?,
-    )?;
-    if output.exists() {
-        fs::remove_file(output)?;
-    }
-    fs::rename(tmp, output)?;
+    let body = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
+    replace_manifest(output, &body)?;
     Ok(manifest)
+}
+
+fn replace_manifest(output: &Path, body: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let (tmp, mut file) = loop {
+        let candidate = parent.join(format!(
+            ".wow-assets-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(body).and_then(|()| file.sync_all());
+    drop(file);
+    // Publish only a complete file without removing the previous output first.
+    let result = written.and_then(|()| fs::rename(&tmp, output));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn scan_dir(path: &Path) -> io::Result<AssetDirectory> {
@@ -119,6 +144,44 @@ fn collect_map_ids(path: &Path, ids: &mut BTreeSet<u32>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manifest_replaces_complete_output_and_cleans_up_failed_publish() {
+        static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wow-bot-manifest-publish-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let result = (|| -> io::Result<()> {
+            let paths = ResolvedRuntimeDataPaths {
+                dbc: dir.join("dbc"),
+                maps: dir.join("maps"),
+                vmaps: dir.join("vmaps"),
+                mmaps: dir.join("mmaps"),
+            };
+            for path in [&paths.dbc, &paths.maps, &paths.vmaps, &paths.mmaps] {
+                fs::create_dir(path)?;
+            }
+            let out = dir.join("manifest.json");
+            for (name, ids) in [("0010000.map", vec![1]), ("5300000.map", vec![1, 530])] {
+                fs::write(paths.maps.join(name), b"synthetic")?;
+                generate_runtime_asset_manifest(&paths, &out)?;
+                let decoded: RuntimeAssetManifest = serde_json::from_slice(&fs::read(&out)?)?;
+                assert_eq!(decoded.map_ids, ids);
+            }
+            let blocked = dir.join("blocked.json");
+            fs::create_dir(&blocked)?;
+            fs::write(blocked.join("sentinel"), b"keep")?;
+            assert!(generate_runtime_asset_manifest(&paths, &blocked).is_err());
+            assert_eq!(fs::read(blocked.join("sentinel"))?, b"keep");
+            assert_eq!(fs::read_dir(&dir)?.count(), 6);
+            Ok(())
+        })();
+        fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+    }
+
     #[test]
     fn map_id_comes_from_first_three_filename_digits() {
         let dir = std::env::temp_dir().join(format!("wow-bot-manifest-{}", std::process::id()));

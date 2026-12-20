@@ -169,6 +169,37 @@ fn table<'a>(root: &'a toml::Value, path: &[&str]) -> Option<&'a toml::Value> {
     path.iter().try_fold(root, |value, key| value.get(*key))
 }
 
+// Missing legacy options retain defaults; a present malformed value must not
+// look like a missing one.
+fn optional_local_value<'a>(
+    root: &'a toml::Value,
+    path: &[&str],
+) -> Result<Option<&'a toml::Value>> {
+    let mut current = root;
+    for (index, key) in path.iter().enumerate() {
+        let table = current
+            .as_table()
+            .with_context(|| format!("{} must be a table", path[..index].join(".")))?;
+        let Some(value) = table.get(*key) else {
+            return Ok(None);
+        };
+        current = value;
+    }
+    Ok(Some(current))
+}
+
+fn optional_data_path(root: &toml::Value, path: &[&str]) -> Result<Option<PathBuf>> {
+    optional_local_value(root, path)?
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| !path.trim().is_empty())
+                .map(PathBuf::from)
+                .with_context(|| format!("{} must be a nonempty path string", path.join(".")))
+        })
+        .transpose()
+}
+
 fn string(root: &toml::Value, path: &[&str]) -> Option<String> {
     table(root, path)?.as_str().map(str::to_owned)
 }
@@ -266,9 +297,8 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
     let realm_name = string(&values, &["proxy", "upstream", "realm_name"])
         .or_else(|| string(&values, &["wow", "realm_name"]))
         .unwrap_or_else(|| "AzerothCore".to_owned());
-    let data_dir = string(&values, &["data_dir"])
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("data"));
+    let data_dir =
+        optional_data_path(&values, &["data_dir"])?.unwrap_or_else(|| PathBuf::from("data"));
     let data_dir = resolve_from(parent, data_dir);
 
     let mut config = AppConfig {
@@ -283,11 +313,11 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
         .and_then(|section| section.get("required"))
         .and_then(toml::Value::as_bool)
         .unwrap_or(config.memory.required);
-    config.debug.enabled = values
-        .get("debug")
-        .and_then(|section| section.get("enabled"))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(config.debug.enabled);
+    if let Some(enabled) = optional_local_value(&values, &["debug", "enabled"])? {
+        config.debug.enabled = enabled
+            .as_bool()
+            .context("debug.enabled must be a boolean")?;
+    }
     config.runtime.control_bind =
         string(&values, &["server", "bind"]).unwrap_or_else(|| config.runtime.control_bind.clone());
     config.runtime.worker_queue = number(&values, &["proxy", "limits", "worker_command_capacity"])
@@ -300,14 +330,16 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
         config.runtime.runtime_tuning =
             parse_runtime_tuning(tuning.clone()).context("parse runtime_tuning settings")?;
     }
-    let data_path =
-        |key| string(&values, &["wow", key]).map(|path| resolve_from(parent, PathBuf::from(path)));
+    let data_path = |key| {
+        optional_data_path(&values, &["wow", key])
+            .map(|value| value.map(|path| resolve_from(parent, path)))
+    };
     let data = &mut config.runtime.runtime_data;
     data.root = data_dir;
-    data.dbc = data_path("dbc_dir");
-    data.maps = data_path("maps_dir");
-    data.vmaps = data_path("vmaps_dir");
-    data.mmaps = data_path("mmaps_dir");
+    data.dbc = data_path("dbc_dir")?;
+    data.maps = data_path("maps_dir")?;
+    data.vmaps = data_path("vmaps_dir")?;
+    data.mmaps = data_path("mmaps_dir")?;
 
     config.upstream = UpstreamConfig {
         auth_host,
@@ -503,16 +535,70 @@ need_usable_upgrades = true
         }
     }
 
+    #[test]
+    fn legacy_local_options_reject_present_malformed_values_and_resolve_valid_paths() {
+        let directory = synthetic_directory(&std::env::temp_dir(), "local-options");
+        let path = directory.join("config.toml");
+        let result = (|| -> Result<()> {
+            fs::write(
+                directory.join("bots.toml"),
+                r#"version = 1
+[[accounts]]
+id = "fixture-account"
+username = "fixture-user"
+password = "synthetic-not-secret"
+[[bots]]
+id = "fixture-bot"
+account = "fixture-account"
+character = "Fixture"
+"#,
+            )?;
+            for (input, expected) in [
+                ("debug = 1", "debug must be a table"),
+                ("[debug]\nenabled = 1", "debug.enabled must be a boolean"),
+                ("data_dir = true", "data_dir must be a nonempty path string"),
+                (
+                    "[wow]\ndbc_dir = ''",
+                    "wow.dbc_dir must be a nonempty path string",
+                ),
+            ] {
+                fs::write(&path, input)?;
+                let error = load_toml(&path)
+                    .err()
+                    .with_context(|| format!("accepted {input}"))?;
+                assert!(error.to_string().contains(expected), "{error:#}");
+            }
+            fs::write(&path, "data_dir = 'assets'\n[wow]\ndbc_dir = 'override'")?;
+            let resolved = load_toml(&path)?.runtime.runtime_data.resolved();
+            assert_eq!(resolved.dbc, directory.join("override"));
+            assert_eq!(resolved.maps, directory.join("assets/maps"));
+
+            let json_path = directory.join("truncated.json");
+            let truncated = br#"{"runtime":{"runtime_tuning":"#;
+            fs::write(&json_path, truncated)?;
+            let error = AppConfig::load_or_create(&json_path)
+                .err()
+                .context("accepted truncated config")?;
+            assert!(error.contains("failed to parse"), "{error}");
+            assert_eq!(fs::read(&json_path)?, truncated);
+            Ok(())
+        })();
+        fs::remove_dir_all(&directory).unwrap();
+        result.unwrap();
+    }
+
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn synthetic_directory(parent: &Path, name: &str) -> PathBuf {
+        let unique = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let directory = parent.join(format!("wow-infra-{name}-{}-{unique}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        directory
+    }
 
     #[test]
     fn legacy_toml_uses_shared_ports_and_runtime_tuning_defaults() {
-        let unique = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
-        let directory = Path::new("/private/tmp").join(format!(
-            "wow-infra-runtime-tuning-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&directory).unwrap();
+        let directory = synthetic_directory(Path::new("/private/tmp"), "runtime-tuning");
         let config_path = directory.join("config.toml");
         let roster_path = directory.join("bots.toml");
         fs::write(
