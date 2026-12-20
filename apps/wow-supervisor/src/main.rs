@@ -325,7 +325,7 @@ async fn main() -> Result<()> {
     }
 
     let dispatch_routes = routes.clone();
-    let dispatcher = tokio::spawn(async move {
+    let mut dispatcher = tokio::spawn(async move {
         while let Some(command) = supervisor_rx.recv().await {
             match &command {
                 SupervisorCommand::Shutdown => {
@@ -375,7 +375,11 @@ async fn main() -> Result<()> {
     }
     tracing::info!(accounts = routes.len(), "wow-bot runtime started");
     let terminal_task = if io::stdin().is_terminal() {
-        Some(tokio::spawn(run_terminal_commands(terminal_routes)))
+        Some(tokio::spawn(async move {
+            if let Err(error) = run_terminal_commands(terminal_routes).await {
+                tracing::error!(error = %error, "terminal commands unavailable");
+            }
+        }))
     } else {
         None
     };
@@ -414,15 +418,35 @@ async fn main() -> Result<()> {
     };
 
     worker_shutdown.store(true, Ordering::Release);
-    let _ = supervisor_tx.send(SupervisorCommand::Shutdown).await;
+    // The dispatcher may be blocked on a worker that has stopped reading.
     if let Some(task) = terminal_task {
         task.abort();
     }
-    dispatcher.abort();
+    let mut cleanup_failed = false;
+    match supervisor_tx.try_send(SupervisorCommand::Shutdown) {
+        Ok(()) => match tokio::time::timeout(Duration::from_secs(1), &mut dispatcher).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::error!(%error, "command dispatcher failed");
+                cleanup_failed = true;
+            }
+            Err(_) => {
+                tracing::warn!("command dispatcher did not stop within one second");
+                dispatcher.abort();
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "could not queue supervisor shutdown");
+            dispatcher.abort();
+        }
+    }
     proxy_task.abort();
     accept_task.abort();
-    for (_, child) in &mut children {
-        terminate(child).await;
+    for (lane, child) in &mut children {
+        if let Err(error) = terminate(child).await {
+            tracing::error!(%lane, %error, "worker cleanup failed");
+            cleanup_failed = true;
+        }
     }
 
     match stop_reason {
@@ -439,18 +463,39 @@ async fn main() -> Result<()> {
             return Err(error).context("monitor worker process status");
         }
     }
+    if cleanup_failed {
+        bail!("supervisor cleanup failed; see the preceding errors");
+    }
     Ok(())
 }
 
+// A pending stdin read cannot be cancelled. Keep it off the Tokio blocking
+// pool so runtime shutdown never needs another keypress.
+fn terminal_lines(
+    input: impl io::Read + Send + 'static,
+) -> io::Result<mpsc::Receiver<io::Result<String>>> {
+    let (tx, rx) = mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("terminal-input".into())
+        .spawn(move || {
+            for line in io::BufRead::lines(io::BufReader::new(input)) {
+                let failed = line.is_err();
+                if tx.blocking_send(line).is_err() || failed {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
 async fn run_terminal_commands(routes: HashMap<String, Vec<TerminalRoute>>) -> Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut lines = terminal_lines(io::stdin())?;
     println!("Terminal bot commands ready. Type .bot help for commands.");
 
     loop {
         print!("wow-bot> ");
         io::stdout().flush()?;
-        let Some(line) = lines.next_line().await? else {
+        let Some(line) = lines.recv().await.transpose()? else {
             break;
         };
         if line.trim().is_empty() {
@@ -1259,9 +1304,18 @@ async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
     )
 }
 
-async fn terminate(child: &mut Child) {
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+async fn terminate(child: &mut Child) -> io::Result<()> {
+    if child.try_wait()?.is_none() {
+        tokio::time::timeout(Duration::from_secs(5), child.kill())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "worker did not exit within five seconds",
+                )
+            })??;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1283,6 +1337,50 @@ async fn shutdown_signal() -> &'static str {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_terminal_does_not_block_runtime_shutdown() {
+        let (input, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        writer.write_all(b"hello\n").unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let runtime_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut lines = terminal_lines(input).unwrap();
+                assert_eq!(lines.recv().await.unwrap().unwrap(), "hello");
+            });
+            drop(runtime);
+            done.send(()).unwrap();
+        });
+        let result = wait.recv_timeout(Duration::from_secs(3));
+        drop(writer);
+        runtime_thread.join().unwrap();
+        result.expect("shutdown waited for terminal input");
+    }
+
+    #[tokio::test]
+    async fn terminal_reports_read_failure_and_closes() {
+        let mut lines = terminal_lines(&b"bad\xff\nnext\n"[..]).unwrap();
+        assert_eq!(
+            lines.recv().await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(lines.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_cleanup_handles_running_and_reaped_children() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        terminate(&mut child).await.unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        terminate(&mut child).await.unwrap();
+    }
 
     #[tokio::test]
     async fn worker_monitor_reports_the_lane_for_an_exited_child() {
