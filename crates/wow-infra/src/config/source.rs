@@ -57,6 +57,115 @@ fn default_enabled() -> bool {
     true
 }
 
+// Accept known settings from older TOML files. Keep strict validation for other keys.
+fn omit_legacy(table: &mut toml::Table, section: &str, keys: &[&str]) {
+    for &key in keys {
+        if table.remove(key).is_some() {
+            tracing::warn!(section, key, "ignoring unsupported runtime tuning setting");
+        }
+    }
+}
+
+fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
+    let root = value.as_table_mut().context("expected a tuning table")?;
+    omit_legacy(
+        root,
+        "runtime_tuning",
+        &[
+            "actions",
+            "combat",
+            "quests",
+            "loot",
+            "recovery",
+            "session",
+            "navigation",
+            "observations",
+            "dialogue",
+        ],
+    );
+    if let Some(group) = root.get_mut("group").and_then(toml::Value::as_table_mut) {
+        omit_legacy(
+            group,
+            "group",
+            &[
+                "leash_yards",
+                "tank",
+                "healer",
+                "melee",
+                "ranged",
+                "support",
+            ],
+        );
+    }
+    if let Some(movement) = root.get_mut("movement").and_then(toml::Value::as_table_mut) {
+        omit_legacy(
+            movement,
+            "movement",
+            &[
+                "no_progress_timeout_seconds",
+                "server_correction_distance_yards",
+                "progress_epsilon_yards",
+                "ground_snap_max_delta_yards",
+                "route_end_repair_max_distance_yards",
+                "precision_final_stop_tolerance_yards",
+                "resumed_action_final_stop_tolerance_yards",
+                "generic_final_stop_tolerance_yards",
+                "follow_replan_distance_yards",
+                "max_elapsed_per_tick_ms",
+                "packet_interval_ms",
+                "heartbeat_interval_ms",
+                "max_unmounted_run_speed_yards_per_second",
+            ],
+        );
+    }
+    if let Some(maintenance) = root
+        .get_mut("maintenance")
+        .and_then(toml::Value::as_table_mut)
+    {
+        omit_legacy(
+            maintenance,
+            "maintenance",
+            &[
+                "self_buff_retry_seconds",
+                "party_buff_retry_seconds",
+                "party_buff_candidate_range_yards",
+                "rogue_poison_min_count",
+                "rogue_poison_money_reserve_copper",
+                "rogue_poison_vendor_retry_seconds",
+                "rogue_poison_apply_retry_seconds",
+                "mail_auto_collect_enabled",
+                "auto_bind_inn_enabled",
+                "auto_hearthstone_enabled",
+                "auto_craft_enabled",
+                "auto_craft_spell_ids",
+            ],
+        );
+        if let Some(old) = maintenance.remove("bank_auto_deposit_enabled") {
+            if maintenance
+                .insert("auto_bank_deposit_enabled".into(), old)
+                .is_some()
+            {
+                bail!("duplicate bank deposit setting");
+            }
+        }
+    }
+    // Older files store whole-yard distances as floating-point numbers.
+    for (section, key) in [
+        ("movement", "travel_speed_form_min_yards"),
+        ("maintenance", "mount_min_travel_yards"),
+    ] {
+        if let Some(v) = root.get_mut(section).and_then(|s| s.get_mut(key)) {
+            if let Some(n) = v.as_float() {
+                if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
+                    bail!("expected whole yards for {section}.{key}");
+                }
+                *v = toml::Value::Integer(n as i64);
+            }
+        }
+    }
+    Ok(value.try_into()?)
+}
+
 fn table<'a>(root: &'a toml::Value, path: &[&str]) -> Option<&'a toml::Value> {
     path.iter().try_fold(root, |value, key| value.get(*key))
 }
@@ -187,10 +296,8 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
         number(&values, &["proxy", "limits", "handshake_timeout_ms"])
             .unwrap_or(config.runtime.handshake_timeout_ms);
     if let Some(tuning) = values.get("runtime_tuning") {
-        config.runtime.runtime_tuning = tuning
-            .clone()
-            .try_into::<RuntimeTuning>()
-            .context("parse runtime_tuning settings")?;
+        config.runtime.runtime_tuning =
+            parse_runtime_tuning(tuning.clone()).context("parse runtime_tuning settings")?;
     }
     config.runtime.runtime_data.root = data_dir;
     config.runtime.runtime_data.dbc = string(&values, &["wow", "dbc_dir"])
@@ -356,6 +463,49 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn legacy_tuning_keeps_supported_values() {
+        let tuning = parse_runtime_tuning(
+            toml::from_str(
+                r#"
+[actions]
+spell_cast_timeout_seconds = 5
+[movement]
+travel_speed_form_min_yards = 42.0
+heartbeat_interval_ms = 300
+[maintenance]
+mount_min_travel_yards = 75.0
+auto_mount_enabled = true
+bank_auto_deposit_enabled = false
+mail_auto_collect_enabled = true
+[group.healer]
+follow_start_yards = 10
+[group.loot]
+need_usable_upgrades = true
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tuning.movement.travel_speed_form_min_yards, 42);
+        assert_eq!(tuning.maintenance.mount_min_travel_yards, 75);
+        assert!(tuning.maintenance.auto_mount_enabled);
+        assert!(!tuning.maintenance.auto_bank_deposit_enabled);
+        assert!(tuning.group.loot.need_usable_upgrades);
+    }
+
+    #[test]
+    fn tuning_rejects_typos_ambiguous_keys_and_invalid_distances() {
+        for input in [
+            "[group]\nthreat_delay_mss = 1",
+            "[maintenance]\nbank_auto_deposit_enabled = true\nauto_bank_deposit_enabled = false",
+            "[movement]\ntravel_speed_form_min_yards = 2.5",
+            "[maintenance]\nmount_min_travel_yards = 4294967296.0",
+        ] {
+            assert!(parse_runtime_tuning(toml::from_str(input).unwrap()).is_err());
+        }
+    }
 
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
