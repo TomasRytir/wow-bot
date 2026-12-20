@@ -165,3 +165,31 @@ always reports `dispatched: false`. A `would_accept` result does not confirm
 a cast, cooldown, server response, route, or arrival. The command does not
 reconnect a session or accept raw commands, packets, or authentication
 operations.
+
+### Run the in-process debug hooks
+
+Use `action-run` when you want to exercise a sequence, not just preview a
+proposal. The input is a versioned list of proposals. The runner validates
+one proposal at a time, then feeds a synthetic observation into the state
+reducer. If a proposal fails, the runner stops before later actions.
+Everything stays in the CLI process.
+
+```sh
+wowctl schema debug.action_run --json
+wowctl debug action-run --offline \
+  --fixture apps/wow-cli/tests/fixtures/mock-actions-state.json \
+  --input apps/wow-cli/tests/fixtures/mock-actions-script.json --json
+```
+
+The example moves to a synthetic position, finishes a mock self-cast,
+then uses a fixture item to return to the configured mock home. Each step
+shows the resulting position and revision. Movement and return-home
+observations advance the revision once. A cast advances it twice, once
+for the start and once for the finish. Use the revision from the last
+observation for the next proposal. A script accepts at most 64 proposals.
+
+The return-home hook requires a matching backpack instance and an
+explicit fixture destination. It reports whether the mock position
+actually changed. The hook does not model pathing, collision, cooldowns,
+or server acceptance; `dispatched` is always false. Do not use the
+example as evidence of movement or a Hearthstone cast on a live realm.

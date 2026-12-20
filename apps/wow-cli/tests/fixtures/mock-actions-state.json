@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "revision": 7,
+  "in_world": true,
+  "stage": "act",
+  "allow_movement": true,
+  "allow_cast": true,
+  "allow_item": true,
+  "known_spells": [41],
+  "backpack": [{"item": 12, "guid": 34, "slot": 2, "count": 1}],
+  "position": {"map": 1, "point": {"x": 0, "y": 0, "z": 5}, "orientation": 0},
+  "home": {
+    "item": 12,
+    "destination": {"map": 2, "point": {"x": 20, "y": 30, "z": 5}, "orientation": 0}
+  }
+}

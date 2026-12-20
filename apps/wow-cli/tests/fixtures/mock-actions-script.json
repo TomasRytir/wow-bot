@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "actions": [
+    {"version": 1, "observed_revision": 7, "action": {"type": "move_to", "x": 10, "y": 0, "z": 5}},
+    {"version": 1, "observed_revision": 8, "action": {"type": "cast_self", "spell": 41}},
+    {"version": 1, "observed_revision": 10, "action": {"type": "use_backpack_item", "item": 12, "guid": 34, "slot": 2}}
+  ]
+}

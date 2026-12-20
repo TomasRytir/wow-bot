@@ -371,3 +371,74 @@ fn model_preview_rejects_live_mode_and_unlisted_or_privileged_input() {
         assert_eq!(error["error"]["code"], "invalid_debug_proposal");
     }
 }
+
+#[test]
+fn offline_debug_hooks_move_cast_and_verify_mock_home_arrival() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state.json");
+    let script = fixture.0.join("script.json");
+    fs::write(&state, include_bytes!("fixtures/mock-actions-state.json")).unwrap();
+    fs::write(&script, include_bytes!("fixtures/mock-actions-script.json")).unwrap();
+    let run = || {
+        success(
+            fixture
+                .cli()
+                .args(["debug", "action-run", "--offline", "--fixture"])
+                .arg(&state)
+                .arg("--input")
+                .arg(&script)
+                .arg("--json")
+                .output()
+                .unwrap(),
+        )
+    };
+    let first = run();
+    assert_eq!(first, run(), "fixture execution is deterministic");
+    assert_eq!(first["completed"], true);
+    assert_eq!(first["dispatched"], false);
+    assert_eq!(
+        first["steps"][0]["state"]["position"]["point"]["x"].as_f64(),
+        Some(10.0)
+    );
+    assert_eq!(
+        first["steps"][1]["result"]["detail"]["type"],
+        "cast_finished"
+    );
+    assert_eq!(first["steps"][1]["state"]["revision"], 10);
+    assert_eq!(
+        first["steps"][2]["result"]["detail"]["position_changed"],
+        true
+    );
+    assert_eq!(first["final"]["position"]["map"], 2);
+    assert_eq!(
+        first["final"]["position"]["point"],
+        json!({"x":20.0,"y":30.0,"z":5.0})
+    );
+    assert_eq!(first["final"]["revision"], 11);
+
+    let mut stale: Value = serde_json::from_slice(&fs::read(&script).unwrap()).unwrap();
+    stale["actions"][1]["observed_revision"] = json!(7);
+    fs::write(&script, stale.to_string()).unwrap();
+    let rejected = run();
+    assert_eq!(rejected["completed"], false);
+    assert_eq!(rejected["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rejected["steps"][1]["result"]["detail"]["code"],
+        "stale_state"
+    );
+    assert_eq!(rejected["final"]["position"]["map"], 1);
+}
+
+#[test]
+fn debug_action_runner_requires_explicit_offline_mode() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli()
+        .args(["debug", "action-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_arguments");
+}

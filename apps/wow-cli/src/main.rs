@@ -21,7 +21,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("events", "query tail wait count export"),
     (
         "debug",
-        "errors timeline bundle capture explain action-preview",
+        "errors timeline bundle capture explain action-preview action-run",
     ),
     (
         "navigation",
@@ -276,7 +276,8 @@ fn schemas(selector: Option<&str>) -> Result<Value> {
             "geometry",
             "route",
         ][..],
-        "debug.action_preview" => return Ok(action_preview::schema()),
+        "debug.action_preview" => return Ok(action_preview::schema(false)),
+        "debug.action_run" => return Ok(action_preview::schema(true)),
         "bot.snapshot" => &[
             "format_version",
             "lane",
@@ -356,8 +357,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
             &json!({
                 "format_version":1,"build":env!("CARGO_PKG_VERSION"),
                 "commands":GROUPS,"top_level":SIMPLE,"local_ipc":cfg!(unix),
-                "schemas":["event","movement_step_rejected","bot.snapshot","debug.action_preview"],
+                "schemas":["event","movement_step_rejected","bot.snapshot","debug.action_preview","debug.action_run"],
                 "offline_model_action_preview":true,
+                "offline_model_action_runner":true,
                 "controls":["pause","resume","auto","manual","quest start","mission cancel"],
                 "not_supported":["start worker","stop worker","edit runtime configuration",
                     "complete policy candidate traces","automatic flight recorder","full runtime replay"]
@@ -367,8 +369,8 @@ fn execute(m: &ArgMatches) -> Result<()> {
     if group == "schema" {
         return emit(m, &schemas(selector)?);
     }
-    if (group, op) == ("debug", "action-preview") {
-        return action_preview::run(m);
+    if group == "debug" && matches!(op, "action-preview" | "action-run") {
+        return action_preview::run(m, op == "action-run");
     }
     if group == "replay" || (group == "navigation" && op == "replay") {
         return replay::run(m, op);
