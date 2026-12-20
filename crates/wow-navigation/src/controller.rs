@@ -113,7 +113,7 @@ fn planned_route(
     surfaces: Vec<Option<RouteSurface>>,
 ) -> Result<PlannedRoute, NavigationError> {
     if points.is_empty() {
-        return Err(NavigationError::NoRoute);
+        return Err(NavigationError::EmptyRoute);
     }
     Ok(PlannedRoute {
         map,
@@ -196,20 +196,18 @@ impl MovementController {
             .as_ref()
             .ok_or(NavigationError::MissingNavigationData)?;
         if !position.point.is_finite() || !position.orientation.is_finite() {
-            return Err(NavigationError::NoRoute);
+            return Err(NavigationError::InvalidCoordinate);
         }
-        let projected = navigation
-            .project_walkable_position(
-                position.map,
-                (position.point.x, position.point.y, position.point.z),
-                false,
-                &|| false,
-            )
-            .map_err(|_| NavigationError::NoRoute)?;
+        let projected = navigation.project_walkable_position(
+            position.map,
+            (position.point.x, position.point.y, position.point.z),
+            false,
+            &|| false,
+        )?;
         let horizontal = (projected[0] - position.point.x).hypot(projected[1] - position.point.y);
         let vertical = (projected[2] - position.point.z).abs();
         if horizontal > 1.0 || vertical > 1.0 {
-            return Err(NavigationError::NoRoute);
+            return Err(NavigationError::ProjectionTooFar);
         }
         let sample = [[projected[0], projected[1], projected[2]]];
         let surface = navigation
@@ -217,9 +215,9 @@ impl MovementController {
             .into_iter()
             .next()
             .flatten()
-            .ok_or(NavigationError::NoRoute)?;
+            .ok_or(NavigationError::MissingRouteSurface)?;
         if surface.kind != crate::detour::SurfaceKind::Ground {
-            return Err(NavigationError::NoRoute);
+            return Err(NavigationError::NonGroundSurface);
         }
         Ok(())
     }
@@ -235,18 +233,16 @@ impl MovementController {
             .as_ref()
             .ok_or(NavigationError::MissingNavigationData)?;
         if !position.point.is_finite() || !position.orientation.is_finite() {
-            return Err(NavigationError::NoRoute);
+            return Err(NavigationError::InvalidCoordinate);
         }
-        let projected = navigation
-            .project_walkable_position(
-                position.map,
-                (position.point.x, position.point.y, position.point.z),
-                false,
-                &|| false,
-            )
-            .map_err(|_| NavigationError::NoRoute)?;
+        let projected = navigation.project_walkable_position(
+            position.map,
+            (position.point.x, position.point.y, position.point.z),
+            false,
+            &|| false,
+        )?;
         if (projected[0] - position.point.x).hypot(projected[1] - position.point.y) > 1.0 {
-            return Err(NavigationError::NoRoute);
+            return Err(NavigationError::ProjectionTooFar);
         }
         let sample = [[projected[0], projected[1], projected[2]]];
         let surface = navigation
@@ -254,9 +250,9 @@ impl MovementController {
             .into_iter()
             .next()
             .flatten()
-            .ok_or(NavigationError::NoRoute)?;
+            .ok_or(NavigationError::MissingRouteSurface)?;
         if surface.kind != crate::detour::SurfaceKind::Ground {
-            return Err(NavigationError::NoRoute);
+            return Err(NavigationError::NonGroundSurface);
         }
         Ok(WorldPosition {
             map: position.map,
@@ -364,17 +360,14 @@ impl MovementController {
                 false,
                 &route_cancelled,
             )
-            .map_err(|_| route_planning_error(cancelled, started_at))?;
+            .map_err(|cause| route_planning_error(cancelled, started_at, cause))?;
         let surfaces = navigation
             .route_surfaces_cancellable(current.map, &route_points, &route_cancelled)
-            .map_err(|_| route_planning_error(cancelled, started_at))?;
+            .map_err(|cause| route_planning_error(cancelled, started_at, cause))?;
         let points: Vec<Vec3> = route_points
             .into_iter()
             .map(|point| Vec3::new(point[0], point[1], point[2]))
             .collect();
-        if points.is_empty() {
-            return Err(NavigationError::NoRoute);
-        }
         planned_route(current.map, destination, points, surfaces)
     }
 
@@ -512,19 +505,24 @@ impl MovementController {
         ];
         let sample = navigation
             .local_geometry_sample(current.map, &probes)
-            .ok_or(NavigationError::NoRoute)?;
-        match sample.assess(
+            .ok_or(NavigationError::LocalGeometryUnavailable)?;
+        Self::validate_assessment(sample.assess(
             std::time::Instant::now(),
             LOCAL_VISION_MAX_AGE,
             LOCAL_VISION_MAX_DROP_YARDS,
-        ) {
-            crate::detour::LocalRouteAssessment::Clear => Ok(()),
-            crate::detour::LocalRouteAssessment::UnsafeDrop => {
-                Err(NavigationError::FloorDiscontinuity)
-            }
-            crate::detour::LocalRouteAssessment::Blocked
-            | crate::detour::LocalRouteAssessment::Unknown
-            | crate::detour::LocalRouteAssessment::Stale => Err(NavigationError::NoRoute),
+        ))
+    }
+
+    fn validate_assessment(
+        assessment: crate::detour::LocalRouteAssessment,
+    ) -> Result<(), NavigationError> {
+        use crate::detour::LocalRouteAssessment::*;
+        match assessment {
+            Clear => Ok(()),
+            UnsafeDrop => Err(NavigationError::FloorDiscontinuity),
+            Blocked => Err(NavigationError::LocalGeometryBlocked),
+            Unknown => Err(NavigationError::LocalGeometryUnknown),
+            Stale => Err(NavigationError::LocalGeometryStale),
         }
     }
 
@@ -568,7 +566,7 @@ impl MovementController {
         let expected_z = route_segment_height(current.point, waypoint, step.next);
         let surfaces = {
             let guard = lock_recover(&self.route);
-            let route = guard.as_ref().ok_or(NavigationError::NoRoute)?;
+            let route = guard.as_ref().ok_or(NavigationError::RouteCursorMissing)?;
             let current_surface = route.surfaces.get(route_index).copied().flatten();
             let previous_surface = route_index
                 .checked_sub(1)
@@ -615,14 +613,12 @@ impl MovementController {
             })
         };
         if needs_route {
-            let points = navigation
-                .route(
-                    current.map,
-                    (current.point.x, current.point.y, current.point.z),
-                    (destination.x, destination.y, destination.z),
-                    false,
-                )
-                .map_err(|_| NavigationError::NoRoute)?;
+            let points = navigation.route(
+                current.map,
+                (current.point.x, current.point.y, current.point.z),
+                (destination.x, destination.y, destination.z),
+                false,
+            )?;
             let route_points: Vec<[f32; 3]> = points;
             let surfaces = navigation.route_surfaces(current.map, &route_points);
             let points: Vec<Vec3> = route_points
@@ -630,7 +626,7 @@ impl MovementController {
                 .map(|point| Vec3::new(point[0], point[1], point[2]))
                 .collect();
             if points.is_empty() {
-                return Err(NavigationError::NoRoute);
+                return Err(NavigationError::EmptyRoute);
             }
             let index = usize::from(points.len() > 1);
             *lock_recover(&self.route) = Some(RouteCursor {
@@ -643,7 +639,7 @@ impl MovementController {
         }
         self.advance_route_cursor(current.point);
         let guard = lock_recover(&self.route);
-        let route = guard.as_ref().ok_or(NavigationError::NoRoute)?;
+        let route = guard.as_ref().ok_or(NavigationError::RouteCursorMissing)?;
         Ok((
             route
                 .points
@@ -678,13 +674,14 @@ impl MovementController {
 fn route_planning_error(
     cancelled: &(dyn Fn() -> bool + Sync),
     started_at: Instant,
+    cause: anyhow::Error,
 ) -> NavigationError {
     if cancelled() {
         NavigationError::RoutePlanningCancelled
     } else if started_at.elapsed() >= ROUTE_PLANNING_DEADLINE {
         NavigationError::RoutePlanningDeadlineExceeded
     } else {
-        NavigationError::NoRoute
+        cause.into()
     }
 }
 
@@ -771,7 +768,7 @@ pub fn next_step_with_3d_arrival(
                 return Ok(None);
             }
             if horizontal <= f32::EPSILON {
-                return Err(NavigationError::NoRoute);
+                return Err(NavigationError::VerticalOnlyMovement);
             }
             let step = maximum_step.min((horizontal - acceptable_range).max(0.25));
             let scale = step / horizontal.max(0.001);
@@ -802,6 +799,64 @@ pub fn next_step_with_3d_arrival(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_assessments_have_distinct_results() {
+        use crate::detour::LocalRouteAssessment::*;
+        use NavigationError::*;
+        for (assessment, expected) in [
+            (Clear, Ok(())),
+            (Blocked, Err(LocalGeometryBlocked)),
+            (Unknown, Err(LocalGeometryUnknown)),
+            (Stale, Err(LocalGeometryStale)),
+            (UnsafeDrop, Err(FloorDiscontinuity)),
+        ] {
+            assert_eq!(
+                MovementController::validate_assessment(assessment),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn planner_preserves_wrapped_detour_causes() {
+        use crate::detour::NavigationError as Cause;
+        for cause in [
+            Cause::Disconnected { explored: Some(12) },
+            Cause::SearchLimit {
+                expanded_nodes: 8,
+                limit: 8,
+            },
+            Cause::NoRoute {
+                detail: "missing corridor".into(),
+            },
+        ] {
+            let error = anyhow::Error::new(cause.clone()).context("planning");
+            assert_eq!(
+                route_planning_error(&|| false, Instant::now(), error),
+                NavigationError::Detour(cause)
+            );
+        }
+    }
+
+    #[test]
+    fn ground_step_distinguishes_vertical_only_movement_from_arrival() {
+        let step = |use_3d| {
+            next_step_with_3d_arrival(
+                Vec3::new(1.0, 2.0, 3.0),
+                Vec3::new(1.0, 2.0, 5.0),
+                1.0,
+                0.5,
+                LocomotionMode::Ground,
+                use_3d,
+            )
+        };
+        assert!(matches!(
+            step(true),
+            Err(NavigationError::VerticalOnlyMovement)
+        ));
+        assert!(matches!(step(false), Ok(None)));
+    }
 
     #[test]
     fn route_planning_admission_is_bounded_across_controller_clones() {

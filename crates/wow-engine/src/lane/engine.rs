@@ -4977,13 +4977,7 @@ impl LaneEngine {
         movement: &PendingMovement,
         error: &wow_navigation::NavigationError,
     ) -> bool {
-        if movement.purpose != MovementPurpose::ApproachGroundedTarget
-            || !matches!(
-                error,
-                wow_navigation::NavigationError::NoRoute
-                    | wow_navigation::NavigationError::FloorDiscontinuity
-            )
-        {
+        if movement.purpose != MovementPurpose::ApproachGroundedTarget || !error.is_path_failure() {
             return false;
         }
         let Some(target) = movement
@@ -7550,10 +7544,8 @@ fn is_terminal_navigation_failure(error: &wow_navigation::NavigationError) -> bo
         error,
         wow_navigation::NavigationError::InvalidCoordinate
             | wow_navigation::NavigationError::MissingNavigationData
-            | wow_navigation::NavigationError::NoRoute
-            | wow_navigation::NavigationError::FloorDiscontinuity
             | wow_navigation::NavigationError::RetryExhausted
-    )
+    ) || error.is_path_failure()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11731,13 +11723,18 @@ mod tests {
         for error in [
             wow_navigation::NavigationError::InvalidCoordinate,
             wow_navigation::NavigationError::MissingNavigationData,
-            wow_navigation::NavigationError::NoRoute,
+            wow_navigation::NavigationError::EmptyRoute,
+            wow_navigation::NavigationError::LocalGeometryBlocked,
             wow_navigation::NavigationError::FloorDiscontinuity,
             wow_navigation::NavigationError::RetryExhausted,
         ] {
             assert!(is_terminal_navigation_failure(&error), "{error:?}");
         }
         for error in [
+            wow_navigation::NavigationError::LocalGeometryStale,
+            wow_navigation::NavigationError::LocalGeometryUnknown,
+            wow_navigation::NavigationError::LocalGeometryUnavailable,
+            wow_navigation::NavigationError::RouteCursorMissing,
             wow_navigation::NavigationError::RoutePlannerBusy,
             wow_navigation::NavigationError::RoutePlanningCancelled,
             wow_navigation::NavigationError::RoutePlanningDeadlineExceeded,

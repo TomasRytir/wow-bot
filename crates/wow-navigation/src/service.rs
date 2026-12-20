@@ -1,16 +1,58 @@
 use crate::Route;
 use wow_domain::Vec3;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NavigationError {
     InvalidCoordinate,
     MissingNavigationData,
-    NoRoute,
+    Detour(crate::detour::NavigationError),
+    NavigationDataError(String),
+    EmptyRoute,
+    RouteCursorMissing,
+    VerticalOnlyMovement,
+    ProjectionTooFar,
+    MissingRouteSurface,
+    NonGroundSurface,
+    LocalGeometryUnavailable,
+    LocalGeometryBlocked,
+    LocalGeometryUnknown,
+    LocalGeometryStale,
     FloorDiscontinuity,
     RetryExhausted,
     RoutePlannerBusy,
     RoutePlanningCancelled,
     RoutePlanningDeadlineExceeded,
+}
+
+impl From<anyhow::Error> for NavigationError {
+    fn from(error: anyhow::Error) -> Self {
+        match error.downcast::<crate::detour::NavigationError>() {
+            Ok(cause) => Self::Detour(cause),
+            Err(other) => Self::NavigationDataError(format!("{other:#}")),
+        }
+    }
+}
+
+impl NavigationError {
+    /// Only persistent path failures count against a target's reachability.
+    pub fn is_path_failure(&self) -> bool {
+        use crate::detour::NavigationError as Cause;
+        matches!(
+            self,
+            Self::Detour(
+                Cause::Disconnected { .. }
+                    | Cause::NoNearbyPolygon { .. }
+                    | Cause::NoRoute { .. }
+                    | Cause::SearchLimit { .. }
+                    | Cause::StartSurfaceMismatch { .. }
+            ) | Self::EmptyRoute
+                | Self::VerticalOnlyMovement
+                | Self::ProjectionTooFar
+                | Self::NonGroundSurface
+                | Self::LocalGeometryBlocked
+                | Self::FloorDiscontinuity
+        )
+    }
 }
 
 pub trait RoutePlanner: Send + Sync {
