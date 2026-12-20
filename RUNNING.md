@@ -77,6 +77,26 @@ Use the repository service script to keep the supervisor running after the termi
 
 The supervisor log remains at `wow-bot-data/logs/wow-bot.log`. Launchd captures stdout and stderr at `wow-bot/tmp/logs/supervisor-console.log`.
 
+## Gameplay debug report
+
+On an authorized private test realm, use the bot's existing `.log start`,
+`.log mark`, and `.log stop` commands. The stop command gives the local
+Action Log file. To share a metadata-only report without the source capture:
+
+```sh
+python3 tools/bot-debug-report.py --action "$ACTION_LOG" \
+  --diagnostic "$MATCHING_LANE_JSONL" > "$REPORT"
+```
+
+The optional `--diagnostic` flag may be repeated (one file per stream of
+the same lane). The report gives packet counts by direction, opcode and
+source, relative timing, diagnostic coverage of the capture window, and
+visible sequence gaps. A recorded packet may be an attempted or observed
+frame, not confirmation that the server received it. No account names,
+marker text, packet bodies, fingerprints, positions, or raw log excerpts
+are exported. This tool reads only local files and does not launch WoW,
+send packets, or upload anything. Exit code 2 means the output is partial.
+
 ## World-knowledge generator
 
 With no output argument, generated knowledge is written under the bot-owned `generated/` directory:
