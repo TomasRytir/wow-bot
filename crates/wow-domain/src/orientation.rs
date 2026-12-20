@@ -10,13 +10,23 @@ impl Radians {
         if !value.is_finite() {
             return None;
         }
-        Some(Self(value.rem_euclid(TAU)))
+        let angle = value.rem_euclid(TAU);
+        // A small negative input can round up to a full turn.
+        Some(Self(if angle >= TAU { 0.0 } else { angle }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rounded_full_turn_is_canonical_zero() {
+        assert_eq!(Radians::normalized(-f32::EPSILON), Some(Radians(0.0)));
+        assert_eq!(Radians::normalized(TAU), Some(Radians(0.0)));
+        assert_eq!(Radians::normalized(f32::NAN), None);
+        assert_eq!(Radians::normalized(f32::INFINITY), None);
+    }
+
     #[test]
     fn normalization_is_canonical() {
         let a = Radians::normalized(-1.0).unwrap().0;
