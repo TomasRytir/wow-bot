@@ -8,8 +8,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use wow_control_proto::WorkerToProxy;
 use wow_domain::*;
-use wow_domain::{percentage::whole_percent, time::Millis};
-use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
+use wow_domain::{distance::Yards, percentage::whole_percent, time::Millis};
+use wow_infra::logging::structured::{
+    DiagnosticLogger, DiagnosticStream, MOVEMENT_ROUTE_REJECTED, MOVEMENT_STEP_REJECTED,
+};
 use wow_policy::questing::{
     objectives::{ObjectiveResolution, resolve as resolve_objective, resolve_with_exclusions},
     tasks::{QuestWorkId, QuestWorkKey, QuestWorkRuntime},
@@ -812,16 +814,117 @@ impl LaneEngine {
         true
     }
 
+    fn mission_kind(&self) -> &'static str {
+        match &self.state.mission.intent {
+            MissionIntent::Idle => "idle",
+            MissionIntent::Quest => "quest",
+            MissionIntent::Gather { .. } => "gather",
+            MissionIntent::Grind { .. } => "grind",
+            MissionIntent::Battleground { .. } => "battleground",
+            MissionIntent::Party { .. } => "party",
+            MissionIntent::Raid { .. } => "raid",
+            MissionIntent::Goal { .. } => "goal",
+        }
+    }
+
+    fn publish_observation(&self) {
+        let Some(logger) = &self.diagnostics else {
+            return;
+        };
+        use serde_json::json;
+        let state = &self.state.authoritative;
+        let id = self.authoritative_player_id();
+        let player = id.and_then(|key| state.entities.0.get(&key));
+        const NEARBY_LIMIT: usize = 64;
+        const COLLECTION_LIMIT: usize = 128;
+        let mut nearby = Vec::with_capacity(NEARBY_LIMIT);
+        let mut nearby_total = 0usize;
+        if let Some(origin) = state.position.player {
+            for entity in state.entities.0.values() {
+                let Some(point) = entity.position else {
+                    continue;
+                };
+                if point.map != origin.map || Some(entity.id) == id {
+                    continue;
+                }
+                let Some(distance) = Yards::between(origin.point, point.point) else {
+                    continue;
+                };
+                let distance = distance.0;
+                nearby_total += 1;
+                let index = nearby.partition_point(
+                    |&(prior, other): &(f32, &wow_state::entities::EntityState)| {
+                        prior
+                            .total_cmp(&distance)
+                            .then_with(|| other.id.cmp(&entity.id))
+                            .is_le()
+                    },
+                );
+                if index < NEARBY_LIMIT {
+                    if nearby.len() == NEARBY_LIMIT {
+                        nearby.pop();
+                    }
+                    nearby.insert(index, (distance, entity));
+                }
+            }
+        }
+        let entities = nearby
+            .iter()
+            .map(|(distance, entity)| {
+                json!({
+                    "entry": entity.entry, "kind": entity.kind, "position": entity.position,
+                    "distance_yards": distance, "health": entity.health, "level": entity.level,
+                    "npc_flags": entity.npc_flags,
+                })
+            })
+            .collect::<Vec<_>>();
+        let inv = &state.inventory;
+        let caps = &state.capabilities;
+        let controller = self.movement_controller.as_ref();
+        logger.snapshot(self.state.lane,json!({
+            "revision":state.revision,"worker":self.state.worker,"activation":format!("{:?}",self.state.activation),
+            "authenticated":state.session.authenticated,"in_world":state.session.in_world,"pause":self.state.pause,
+            "position":state.position.player,
+            "position_evidence":{"source":state.position.player.map(|_| "reduced_player_state"),"age_ms":null,"age_unavailable_reason":"no_position_observation_timestamp"},
+            "moving":state.position.moving,"speed_yards_per_second":state.position.run_speed_yards_per_second,
+            "mission":{"id":self.state.mission.id,"kind":self.mission_kind(),"revision":self.state.mission_revision},
+            "decision":{"last_dispatch":format!("{:?}",self.last_dispatch),"last_wait_recorded":self.last_wait_reason.is_some()},
+            "navigation":{"route":controller.and_then(|c|c.route_snapshot()),"geometry":controller.and_then(|c|c.geometry_snapshot()),
+                "movement":self.pending_movement.as_ref().map(|m|json!({"id":m.runtime.id.0,"purpose":format!("{:?}",m.purpose),"destination":m.destination,"failures":m.route_failures,"acceptable_range":m.acceptable_range,
+                    "position_evidence":{"source":m.progress_source,"revision":m.progress_revision.map(StateRevision::get),
+                        "tracked_age_ms":m.progress_revision.map(|_| m.last_position_update_at.elapsed().as_millis())},
+                    "last_progress_age_ms":m.last_progress_at.elapsed().as_millis()}))},
+            "world":{"nearby":entities,"total":nearby_total,"truncated":nearby_total>NEARBY_LIMIT},
+            "character":{"health":player.and_then(|e|e.health),"level":player.and_then(|e|e.level),"power":player.and_then(|e|e.power),"class_id":caps.class_id,
+                "inventory":inv.items.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
+                "free_slots":inv.free_slots,"equipment":inv.equipped_items.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
+                "spells":caps.spells.iter().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
+                "talents":&caps.active_talents[..caps.active_talents.len().min(COLLECTION_LIMIT)],
+                "skills":state.professions.skills.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
+                "cooldowns":caps.spell_cooldowns.iter().take(COLLECTION_LIMIT).collect::<BTreeMap<_,_>>(),
+                "buffs":id.map(|i|state.auras.spells(i).into_iter().take(COLLECTION_LIMIT).collect::<Vec<_>>()),
+                "collection_limit":COLLECTION_LIMIT},
+            "combat":{"in_combat":player.and_then(|e|e.in_combat()),"cast":id.and_then(|i|state.active_casts.get(&i))},
+            "quest":{"active":state.quests.active.iter().take(COLLECTION_LIMIT).map(|(quest,progress)|json!({
+                "quest":quest,"complete":progress.complete,"objectives":&progress.objectives[..progress.objectives.len().min(COLLECTION_LIMIT)],
+            })).collect::<Vec<_>>(),"available":state.quests.offers.keys().take(COLLECTION_LIMIT).collect::<Vec<_>>(),
+                "active_count":state.quests.active.len(),"available_count":state.quests.offers.len(),"completed_count":state.quests.completed.len()}
+        }));
+    }
+
     pub async fn run(mut self) {
         if let Some(routes) = &self.transport_routes {
             tracing::info!(lane=?self.state.lane, valid_transport_legs=routes.len(), "authored transport routes loaded");
         }
+        let mut observe = tokio::time::interval(Duration::from_millis(500));
+        observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut mission_tick = tokio::time::interval(ENGINE_TICK_INTERVAL);
         mission_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut movement_tick = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
         movement_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = observe.tick() => self.publish_observation(),
                 _ = mission_tick.tick() => {
                     if !self.tick_mission().await { break; }
                 }
@@ -1478,16 +1581,7 @@ impl LaneEngine {
                     "mission_installed",
                     serde_json::json!({
                         "mission_id": self.state.mission.id.0,
-                        "mission_kind": match &self.state.mission.intent {
-                            MissionIntent::Idle => "idle",
-                            MissionIntent::Quest => "quest",
-                            MissionIntent::Gather { .. } => "gather",
-                            MissionIntent::Grind { .. } => "grind",
-                            MissionIntent::Battleground { .. } => "battleground",
-                            MissionIntent::Party { .. } => "party",
-                            MissionIntent::Raid { .. } => "raid",
-                            MissionIntent::Goal { .. } => "goal",
-                        },
+                        "mission_kind": self.mission_kind(),
                         "revision": format!("{:?}", self.state.mission_revision),
                     }),
                 );
@@ -4574,6 +4668,7 @@ impl LaneEngine {
                 serde_json::json!({
                     "work_id": movement.work.id.0,
                     "movement_id": movement.runtime.id.0,
+                    "movement_id": movement.runtime.id.0,
                     "source": movement.progress_source,
                     "revision": movement.progress_revision.map(StateRevision::get),
                     "reason": reason,
@@ -4597,6 +4692,7 @@ impl LaneEngine {
                 "movement_progress",
                 serde_json::json!({
                     "work_id": movement.work.id.0,
+                    "movement_id": movement.runtime.id.0,
                     "locomotion": format!("{locomotion:?}"),
                     "remaining": distance,
                     "mover_controlled": controlled_mover,
@@ -4708,6 +4804,10 @@ impl LaneEngine {
                                         "movement_id": movement.runtime.id.0,
                                         "epoch": movement.runtime.epoch.get(),
                                         "source_revision": stamp.state.get(),
+                                        "planning_ms": job.started_at.elapsed().as_millis(),
+                                        "from": job.stamped.value,
+                                        "destination": movement.destination,
+                                        "route": controller.route_snapshot(),
                                     }),
                                 );
                             }
@@ -4716,12 +4816,15 @@ impl LaneEngine {
                             movement.route_failures = movement.route_failures.saturating_add(1);
                             self.diagnostic(
                                 DiagnosticStream::Navigation,
-                                "movement_route_rejected",
+                                MOVEMENT_ROUTE_REJECTED,
                                 serde_json::json!({
                                     "movement_id": movement.runtime.id.0,
                                     "epoch": movement.runtime.epoch.get(),
                                     "attempt": movement.route_failures,
-                                    "reason": format!("{error:?}"),
+                                    "reason": navigation_reason(&error),
+                                    "from": job.stamped.value,
+                                    "destination": movement.destination,
+                                    "planning_ms": job.started_at.elapsed().as_millis(),
                                 }),
                             );
                             if movement.route_failures >= 3 {
@@ -4743,6 +4846,19 @@ impl LaneEngine {
                         Err(error) => {
                             tracing::warn!(lane=?self.state.lane, ?error, "movement route worker failed");
                             movement.route_failures = movement.route_failures.saturating_add(1);
+                            self.diagnostic(
+                                DiagnosticStream::Navigation,
+                                MOVEMENT_ROUTE_REJECTED,
+                                serde_json::json!({
+                                    "movement_id": movement.runtime.id.0,
+                                    "epoch": movement.runtime.epoch.get(),
+                                    "attempt": movement.route_failures,
+                                    "reason": "route_worker_failed",
+                                    "from": job.stamped.value,
+                                    "destination": movement.destination,
+                                    "planning_ms": job.started_at.elapsed().as_millis(),
+                                }),
+                            );
                             if movement.route_failures >= 3 {
                                 self.waiting("movement route worker failed three times; scheduler will re-ground before retry".into());
                                 self.pending_movement = None;
@@ -4815,6 +4931,19 @@ impl LaneEngine {
             let mut route_destinations = vec![movement.destination.point];
             route_destinations.extend(movement.alternate_destinations.iter().copied());
             let path_straightness = self.runtime_tuning.movement.path_straightness;
+            self.diagnostic(
+                DiagnosticStream::Navigation,
+                "movement_route_requested",
+                serde_json::json!({
+                    "movement_id": movement.runtime.id.0,
+                    "epoch": movement.runtime.epoch.get(),
+                    "work_id": movement.work.id.0,
+                    "from": route_start,
+                    "destination": movement.destination,
+                    "destination_count": route_destinations.len(),
+                    "path_straightness": path_straightness,
+                }),
+            );
             let route_planning_permit = permit;
             let stamped = crate::runtime::Stamped {
                 stamp: self.state.stamp(),
@@ -4881,6 +5010,7 @@ impl LaneEngine {
                     "movement_step_selected",
                     serde_json::json!({
                         "work_id": movement.work.id.0,
+                        "movement_id": movement.runtime.id.0,
                         "locomotion": format!("{locomotion:?}"),
                         "remaining": distance,
                         "run_speed_yards_per_second": run_speed,
@@ -4912,13 +5042,17 @@ impl LaneEngine {
                 }
                 self.diagnostic(
                     DiagnosticStream::Navigation,
-                    "movement_step_rejected",
+                    MOVEMENT_STEP_REJECTED,
                     serde_json::json!({
                         "work_id": movement.work.id.0,
                         "locomotion": format!("{locomotion:?}"),
                         "purpose": format!("{:?}", movement.purpose),
-                        "reason": format!("{error:?}"),
+                        "reason": navigation_reason(&error),
                         "attempt": movement.route_failures,
+                        "movement_id":movement.runtime.id.0,"from":player,"destination":movement.destination,
+                        "maximum_step":maximum_step,"acceptable_range":movement.acceptable_range,"use_3d_arrival":use_3d_arrival,
+                        "geometry":self.movement_controller.as_ref().and_then(|c|c.geometry_snapshot()),
+                        "route":self.movement_controller.as_ref().and_then(|c|c.route_snapshot()),
                     }),
                 );
                 if genuine_path_failure
@@ -6900,6 +7034,36 @@ impl LaneEngine {
     }
 
     async fn submit(&mut self, action: ProposedAction) -> bool {
+        let id = action.id;
+        let origin = action.origin;
+        let task = action.task;
+        let (kind, spell) = match &action.command {
+            GameplayCommand::Attack(_) => ("attack", None),
+            GameplayCommand::Cast { spell, .. } => ("cast", Some(*spell)),
+            GameplayCommand::MoveTo(_) => ("move_to", None),
+            GameplayCommand::StopMovement => ("stop_movement", None),
+            GameplayCommand::Loot(_) => ("loot", None),
+            GameplayCommand::Interact(_) => ("interact", None),
+            GameplayCommand::Gather(_) => ("gather", None),
+            GameplayCommand::Fish => ("fish", None),
+            GameplayCommand::UseItem { .. } => ("use_item", None),
+            _ => ("other", None),
+        };
+        let start = Instant::now();
+        let keep_running = self.submit_inner(action).await;
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "action_decision",
+            serde_json::json!({
+                "action_id":id,"task_id":task,"origin":origin,"kind":kind,"spell":spell,
+                "mission_id":self.state.mission.id,"result":format!("{:?}",self.last_dispatch),
+                "duration_us":start.elapsed().as_micros() as u64
+            }),
+        );
+        keep_running
+    }
+
+    async fn submit_inner(&mut self, action: ProposedAction) -> bool {
         if !self.state.runnable() {
             self.last_dispatch = DispatchOutcome::Rejected;
             return true;
@@ -7216,6 +7380,11 @@ impl LaneEngine {
                 true
             }
             ValidationOutcome::Rejected(failure) => {
+                self.diagnostic(
+                    DiagnosticStream::Transition,
+                    "action_rejected",
+                    serde_json::json!({"code":failure.code,"retryable":failure.retryable}),
+                );
                 tracing::warn!(lane=?self.state.lane, code=%failure.code, message=%failure.message, retryable=failure.retryable, "gameplay action rejected by final validator");
                 self.last_dispatch = DispatchOutcome::Rejected;
                 true
@@ -7278,6 +7447,24 @@ impl LaneEngine {
 
     fn waiting(&mut self, reason: String) {
         if self.last_wait_reason.as_deref() != Some(reason.as_str()) {
+            // Free-form reasons can contain user text. Publish only known categories.
+            let category = match reason.as_str() {
+                "configured world session is not yet authoritative" => "session_not_ready",
+                s if s.starts_with("lane paused") => "paused",
+                s if s.starts_with("activation stage") => "activation",
+                s if s.starts_with("movement step rejected") => "movement_step_rejected",
+                s if s.starts_with("movement route planning") => "route_planning",
+                s if s.contains("inventory is full") => "inventory_full",
+                s if s.contains("cooldown") => "cooldown",
+                s if s.contains("quest") => "quest",
+                s if s.contains("combat") => "combat",
+                _ => "other",
+            };
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "scheduler_waiting",
+                serde_json::json!({"category":category,"mission_id":self.state.mission.id}),
+            );
             tracing::info!(lane=?self.state.lane, reason=%reason, "mission scheduler waiting");
             self.last_wait_reason = Some(reason);
         }
@@ -7539,6 +7726,43 @@ fn bounded_candidates_within(
     candidates
 }
 
+// Use explicit codes instead of Debug output, which can include local paths or details.
+fn navigation_reason(error: &wow_navigation::NavigationError) -> &'static str {
+    use wow_navigation::{NavigationError::*, detour::NavigationError as Cause};
+    match error {
+        NavigationDataError(_) => "NavigationDataError",
+        Detour(cause) => match cause {
+            Cause::Cancelled => "Cancelled",
+            Cause::DeadlineExceeded { .. } => "DeadlineExceeded",
+            Cause::Disconnected { .. } => "Disconnected",
+            Cause::NoNearbyPolygon { .. } => "NoNearbyPolygon",
+            Cause::SearchLimit { .. } => "SearchLimit",
+            Cause::StartSurfaceMismatch { .. } => "StartSurfaceMismatch",
+            Cause::WorkerUnavailable { .. } => "WorkerUnavailable",
+            Cause::Superseded => "Superseded",
+            Cause::Deferred => "Deferred",
+            Cause::NoRoute { .. } => "NoRoute",
+        },
+        InvalidCoordinate => "InvalidCoordinate",
+        MissingNavigationData => "MissingNavigationData",
+        EmptyRoute => "EmptyRoute",
+        RouteCursorMissing => "RouteCursorMissing",
+        VerticalOnlyMovement => "VerticalOnlyMovement",
+        ProjectionTooFar => "ProjectionTooFar",
+        MissingRouteSurface => "MissingRouteSurface",
+        NonGroundSurface => "NonGroundSurface",
+        LocalGeometryUnavailable => "LocalGeometryUnavailable",
+        LocalGeometryBlocked => "LocalGeometryBlocked",
+        LocalGeometryUnknown => "LocalGeometryUnknown",
+        LocalGeometryStale => "LocalGeometryStale",
+        FloorDiscontinuity => "FloorDiscontinuity",
+        RetryExhausted => "RetryExhausted",
+        RoutePlannerBusy => "RoutePlannerBusy",
+        RoutePlanningCancelled => "RoutePlanningCancelled",
+        RoutePlanningDeadlineExceeded => "RoutePlanningDeadlineExceeded",
+    }
+}
+
 fn is_terminal_navigation_failure(error: &wow_navigation::NavigationError) -> bool {
     matches!(
         error,
@@ -7593,6 +7817,22 @@ fn is_quest_search_work(movement: &PendingMovement) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn navigation_diagnostic_codes_do_not_export_error_details() {
+        use wow_navigation::{NavigationError, detour::NavigationError as Cause};
+
+        let error = NavigationError::Detour(Cause::NoRoute {
+            detail: "synthetic hidden context".into(),
+        });
+        assert_eq!(navigation_reason(&error), "NoRoute");
+        assert_eq!(
+            navigation_reason(&NavigationError::NavigationDataError(
+                "synthetic local path".into()
+            )),
+            "NavigationDataError"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -9663,6 +9903,70 @@ mod tests {
             .expect("full-bag relief should queue travel to a vendor");
         assert_eq!(movement.destination.point, destination);
         assert_eq!(movement.destination.map, initial_spawn.1.map_id);
+    }
+
+    #[tokio::test]
+    async fn final_step_rejection_reaches_disk_without_another_tick_or_shutdown() {
+        use wow_infra::logging::structured::diagnostic_path;
+
+        let root = std::env::temp_dir().join(format!("wow-final-rejection-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let lane = LaneId(1);
+        let stream = DiagnosticStream::Navigation;
+        let path = diagnostic_path(&root, stream, lane);
+        let logger = DiagnosticLogger::new("synthetic-run", [(stream, lane, path.clone())]);
+        for event in ["run_started", "movement_step_selected"] {
+            logger.record(stream, lane, event, serde_json::json!({}));
+        }
+
+        let mut authoritative = wow_state::AuthoritativeState::default();
+        authoritative.session.in_world = true;
+        authoritative.position.player = Some(WorldPosition {
+            map: 1,
+            point: Vec3::new(1.0, 2.0, 3.0),
+            orientation: 0.0,
+        });
+        let (engine, mut proxy) = test_engine(Mission::quest(MissionId(1)), authoritative);
+        // No navigation data: the engine must publish the typed rejection and send no step.
+        let mut engine = engine.with_diagnostics(logger.clone());
+        engine.queue_movement(
+            Vec3::new(10.0, 2.0, 3.0),
+            1.0,
+            None,
+            PlanOrigin::SystemPolicy,
+            QuestWorkRuntime {
+                id: QuestWorkId(7),
+                key: QuestWorkKey::AcquireQuest { quest: None },
+            },
+            MovementPurpose::SearchArea,
+        );
+        assert!(engine.tick_movement().await);
+        assert!(proxy.try_recv().is_err());
+
+        let row = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(content) = std::fs::read_to_string(&path)
+                    && let Some(row) = content
+                        .split_inclusive('\n')
+                        .filter(|line| line.ends_with('\n'))
+                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .find(|row| row["record_type"] == MOVEMENT_STEP_REJECTED)
+                {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        drop(engine);
+        drop(logger);
+        std::fs::remove_dir_all(root).unwrap();
+        let row = row.expect("rejection was not visible while the logger was still running");
+        assert_eq!(row["sequence"], 3);
+        assert_eq!(row["reason"], "MissingNavigationData");
+        assert_eq!(row["from"]["map"], 1);
+        assert_eq!(row["destination"]["point"]["x"], 10.0);
+        assert!(row["geometry"].is_null());
     }
 
     #[test]

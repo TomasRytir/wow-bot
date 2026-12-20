@@ -1,10 +1,13 @@
 use crate::{
     NavigationError, TerrainSampler,
-    detour::{NavigationData, RouteSurface},
+    detour::{LocalGeometrySample, LocalRouteAssessment, NavigationData, RouteSurface},
 };
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -63,6 +66,7 @@ pub struct MovementStep {
 
 #[derive(Clone, Debug)]
 struct RouteCursor {
+    revision: u64,
     map: u32,
     destination: Vec3,
     points: Vec<Vec3>,
@@ -130,10 +134,21 @@ impl PlannedRoute {
 }
 
 #[derive(Clone)]
+struct GeometryEvidence {
+    recorded_at: Instant,
+    map: u32,
+    probes: [[f32; 3]; 3],
+    sample: Option<LocalGeometrySample>,
+    assessment: Option<LocalRouteAssessment>,
+}
+
+#[derive(Clone)]
 pub struct MovementController {
     terrain: TerrainSampler,
     maximum_step: f32,
     navigation: Option<Arc<NavigationData>>,
+    geometry: Arc<Mutex<Option<GeometryEvidence>>>,
+    route_revision: Arc<AtomicU64>,
     route: Arc<Mutex<Option<RouteCursor>>>,
     route_planning_slots: Arc<Semaphore>,
 }
@@ -157,6 +172,8 @@ impl MovementController {
             terrain,
             maximum_step: 1.5,
             navigation,
+            geometry: Arc::new(Mutex::new(None)),
+            route_revision: Arc::new(AtomicU64::new(0)),
             route: Arc::new(Mutex::new(None)),
             route_planning_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ROUTE_PLANS)),
         }
@@ -169,8 +186,51 @@ impl MovementController {
         self
     }
 
+    pub fn route_snapshot(&self) -> Option<serde_json::Value> {
+        let guard = lock_recover(&self.route);
+        let route = guard.as_ref()?;
+        let start = route.index.min(route.points.len());
+        let end = (start + 128).min(route.points.len());
+        Some(
+            serde_json::json!({"map":route.map,"revision":route.revision,"destination":route.destination,"index":start,
+            "point_count":route.points.len(),"waypoints":&route.points[start..end],"truncated":end<route.points.len()}),
+        )
+    }
+
+    pub fn geometry_snapshot(&self) -> Option<serde_json::Value> {
+        let evidence = lock_recover(&self.geometry).clone()?;
+        let samples = evidence.sample.as_ref().map(|sample| {
+            sample
+                .points
+                .iter()
+                .map(|point| {
+                    serde_json::json!({
+                        "available": point.available,
+                        "height": point.height,
+                        "tile": point.tile,
+                        "polygon": point.polygon,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        use LocalRouteAssessment::*;
+        let code = match evidence.assessment {
+            Some(Clear) => "clear",
+            Some(Blocked) => "blocked",
+            Some(UnsafeDrop) => "unsafe_drop",
+            Some(Unknown) => "unknown",
+            Some(Stale) => "stale",
+            None => "unavailable",
+        };
+        Some(serde_json::json!({
+            "map":evidence.map, "probes":evidence.probes, "samples":samples,
+            "assessment":code, "record_age_ms":evidence.recorded_at.elapsed().as_millis(),
+        }))
+    }
+
     pub fn clear_route(&self) {
         *lock_recover(&self.route) = None;
+        *lock_recover(&self.geometry) = None;
     }
 
     pub fn route_is_ready(&self, map: u32, destination: Vec3) -> bool {
@@ -392,8 +452,13 @@ impl MovementController {
     }
 
     pub fn install_route(&self, plan: PlannedRoute, current: Vec3) {
+        *lock_recover(&self.geometry) = None;
         let index = usize::from(plan.points.len() > 1);
         *lock_recover(&self.route) = Some(RouteCursor {
+            revision: self
+                .route_revision
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1),
             map: plan.map,
             destination: plan.destination,
             points: plan.points,
@@ -421,6 +486,7 @@ impl MovementController {
         mode: LocomotionMode,
         use_3d_arrival: bool,
     ) -> Result<Option<MovementStep>, NavigationError> {
+        *lock_recover(&self.geometry) = None;
         if mode == LocomotionMode::Flight {
             self.clear_route();
             return next_step_with_3d_arrival(
@@ -503,14 +569,22 @@ impl MovementController {
             [middle.x, middle.y, middle.z],
             [step.next.x, step.next.y, step.next.z],
         ];
-        let sample = navigation
-            .local_geometry_sample(current.map, &probes)
-            .ok_or(NavigationError::LocalGeometryUnavailable)?;
-        Self::validate_assessment(sample.assess(
-            std::time::Instant::now(),
-            LOCAL_VISION_MAX_AGE,
-            LOCAL_VISION_MAX_DROP_YARDS,
-        ))
+        let sample = navigation.local_geometry_sample(current.map, &probes);
+        let assessment = sample.as_ref().map(|s| {
+            s.assess(
+                Instant::now(),
+                LOCAL_VISION_MAX_AGE,
+                LOCAL_VISION_MAX_DROP_YARDS,
+            )
+        });
+        *lock_recover(&self.geometry) = Some(GeometryEvidence {
+            recorded_at: Instant::now(),
+            map: current.map,
+            probes,
+            sample,
+            assessment,
+        });
+        Self::validate_assessment(assessment.ok_or(NavigationError::LocalGeometryUnavailable)?)
     }
 
     fn validate_assessment(
@@ -630,6 +704,10 @@ impl MovementController {
             }
             let index = usize::from(points.len() > 1);
             *lock_recover(&self.route) = Some(RouteCursor {
+                revision: self
+                    .route_revision
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1),
                 map: current.map,
                 destination,
                 points,
@@ -799,6 +877,47 @@ pub fn next_step_with_3d_arrival(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_route_evidence_is_bounded_and_revisions_survive_clear() {
+        let maps_dir = std::env::temp_dir().join(format!(
+            "wow-controller-route-evidence-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&maps_dir).unwrap();
+        let controller = MovementController::new(TerrainSampler::new(&maps_dir).unwrap());
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let destination = Vec3::new(139.0, 0.0, 0.0);
+        let points = (0..140)
+            .map(|offset| Vec3::new(offset as f32, 0.0, 0.0))
+            .collect();
+        let plan = planned_route(1, destination, points, vec![None; 140]).unwrap();
+        controller.install_route(plan.clone(), origin);
+
+        let snapshot = controller.route_snapshot().unwrap();
+        assert_eq!(snapshot["revision"], 1);
+        assert_eq!(snapshot["point_count"], 140);
+        assert_eq!(snapshot["waypoints"].as_array().unwrap().len(), 128);
+        assert_eq!(snapshot["truncated"], true);
+
+        *lock_recover(&controller.geometry) = Some(GeometryEvidence {
+            recorded_at: Instant::now() - Duration::from_secs(1),
+            map: 1,
+            probes: [[0.0; 3]; 3],
+            sample: None,
+            assessment: None,
+        });
+        let geometry = controller.geometry_snapshot().unwrap();
+        assert!(geometry["record_age_ms"].as_u64().unwrap() >= 1000);
+        assert!(geometry["samples"].is_null());
+        assert_eq!(geometry["assessment"], "unavailable");
+        controller.clear_route();
+        assert!(controller.geometry_snapshot().is_none());
+        assert!(controller.route_snapshot().is_none());
+        controller.install_route(plan, origin);
+        assert_eq!(controller.route_snapshot().unwrap()["revision"], 2);
+        std::fs::remove_dir(maps_dir).unwrap();
+    }
 
     #[test]
     fn local_assessments_have_distinct_results() {

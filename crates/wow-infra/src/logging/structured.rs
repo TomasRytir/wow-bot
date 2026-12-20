@@ -14,6 +14,9 @@ use std::{
 };
 use wow_domain::{LaneId, time::Millis};
 
+pub const MOVEMENT_STEP_REJECTED: &str = "movement_step_rejected";
+pub const MOVEMENT_ROUTE_REJECTED: &str = "movement_route_rejected";
+
 const QUEUE_CAPACITY: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -71,6 +74,11 @@ pub fn diagnostic_path(log_dir: &Path, stream: DiagnosticStream, lane: LaneId) -
         .join(format!("{lane}.jsonl"))
 }
 
+/// The latest published observation uses the same per-lane naming as transitions.
+pub fn diagnostic_snapshot_path(log_dir: &Path, lane: LaneId) -> PathBuf {
+    diagnostic_path(log_dir, DiagnosticStream::Transition, lane).with_extension("snapshot.json")
+}
+
 #[derive(Clone)]
 pub struct DiagnosticLogger {
     sender: Option<SyncSender<Command>>,
@@ -94,6 +102,7 @@ enum Command {
         record_type: String,
         fields: Value,
     },
+    Snapshot(LaneId, Value),
     Flush(mpsc::Sender<()>),
 }
 
@@ -156,6 +165,23 @@ impl DiagnosticLogger {
             fields,
         };
         try_enqueue(sender, &self.dropped, command);
+    }
+
+    /// Replace the latest observation without appending full state to the event history.
+    pub fn snapshot(&self, lane: LaneId, mut value: Value) {
+        let Some(sender) = &self.sender else { return };
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        object.insert("run_id".into(), Value::from(self.run_id.to_string()));
+        object.insert("lane".into(), Value::from(lane.get()));
+        object.insert("format_version".into(), Value::from(1));
+        object.insert("unix_ms".into(), Value::from(Millis::wall_clock_now().0));
+        object.insert(
+            "dropped_records".into(),
+            Value::from(self.dropped_records()),
+        );
+        try_enqueue(sender, &self.dropped, Command::Snapshot(lane, value));
     }
 
     pub fn dropped_records(&self) -> u64 {
@@ -226,6 +252,10 @@ impl JsonlWriter {
         self.writer.write_all(&line)?;
         self.since_flush = self.since_flush.saturating_add(1);
         if matches!(self.policy, FlushPolicy::EveryRecord)
+            || matches!(
+                record_type,
+                MOVEMENT_STEP_REJECTED | MOVEMENT_ROUTE_REJECTED
+            )
             || self.sequence == 1
             || matches!(self.policy, FlushPolicy::FirstThenEvery(n) if self.since_flush >= n.max(1))
         {
@@ -241,9 +271,43 @@ impl JsonlWriter {
     }
 }
 
+// Write a complete private file before replacing the previous observation.
+fn publish_snapshot(path: &Path, value: &Value) -> std::io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (temp, mut file) = loop {
+        let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = file.write_all(&bytes);
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 fn writer_loop(receiver: mpsc::Receiver<Command>, files: Vec<(DiagnosticStream, LaneId, PathBuf)>) {
+    let mut snapshots = HashMap::new();
+    let mut failed_snapshots = std::collections::HashSet::new();
     let mut writers = HashMap::new();
     for (stream, lane, path) in files {
+        if stream == DiagnosticStream::Transition {
+            snapshots.insert(lane, path.with_extension("snapshot.json"));
+        }
         let writer = match JsonlWriter::open(&path, stream.flush_policy()) {
             Ok(writer) => Some(writer),
             Err(error) => {
@@ -255,6 +319,17 @@ fn writer_loop(receiver: mpsc::Receiver<Command>, files: Vec<(DiagnosticStream, 
     }
     for command in receiver {
         match command {
+            Command::Snapshot(lane, value) => {
+                if let Some(path) = snapshots.get(&lane) {
+                    if let Err(error) = publish_snapshot(path, &value) {
+                        if failed_snapshots.insert(lane) {
+                            tracing::warn!(%lane, %error, "snapshot publication failed; will retry");
+                        }
+                    } else {
+                        failed_snapshots.remove(&lane);
+                    }
+                }
+            }
             Command::Record {
                 stream,
                 lane,
@@ -412,6 +487,85 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 6);
         drop(writer);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejection_flushes_prior_steps_immediately() {
+        let root = test_dir("reject");
+        let path = diagnostic_path(&root, DiagnosticStream::Navigation, LaneId(1));
+        for rejection in [MOVEMENT_STEP_REJECTED, MOVEMENT_ROUTE_REJECTED] {
+            let mut writer =
+                JsonlWriter::open(&path, DiagnosticStream::Navigation.flush_policy()).unwrap();
+            writer.write("run_started", json!({})).unwrap();
+            writer.write("movement_step_selected", json!({})).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+            writer
+                .write(rejection, json!({"reason":"NoRoute"}))
+                .unwrap();
+            let visible = fs::read_to_string(&path).unwrap();
+            assert_eq!(visible.lines().count(), 3);
+            assert!(visible.contains(rejection));
+            assert!(visible.contains("NoRoute"));
+            drop(writer);
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_replaces_previous_state_and_does_not_advance_event_sequence() {
+        let root = test_dir("observation");
+        let lane = LaneId(2);
+        let path = diagnostic_path(&root, DiagnosticStream::Transition, lane);
+        let logger = DiagnosticLogger::new(
+            "test-run",
+            [(DiagnosticStream::Transition, lane, path.clone())],
+        );
+        logger.snapshot(lane, json!({"revision":1}));
+        logger.snapshot(lane, json!({"revision":2}));
+        logger.record(DiagnosticStream::Transition, lane, "test", json!({}));
+        logger.flush();
+        let value: Value =
+            serde_json::from_slice(&fs::read(path.with_extension("snapshot.json")).unwrap())
+                .unwrap();
+        assert_eq!(value["revision"], 2);
+        assert_eq!(value["run_id"], "test-run");
+        assert_eq!(value["lane"], 2);
+        let event: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(event["sequence"], 1);
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_retries_after_failed_replacement_without_leaving_a_temp_file() {
+        let root = test_dir("snapshot-retry");
+        let lane = LaneId(2);
+        let path = diagnostic_path(&root, DiagnosticStream::Transition, lane);
+        let snap = diagnostic_snapshot_path(&root, lane);
+        fs::create_dir_all(&snap).unwrap();
+        let logger = DiagnosticLogger::new(
+            "test-run",
+            [(DiagnosticStream::Transition, lane, path.clone())],
+        );
+        logger.snapshot(lane, json!({"revision": 1}));
+        logger.flush();
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+        fs::remove_dir(&snap).unwrap();
+        logger.snapshot(lane, json!({"revision": 2}));
+        logger.flush();
+        let result: Value = serde_json::from_slice(&fs::read(&snap).unwrap()).unwrap();
+        assert_eq!(result["revision"], 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&snap).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(logger);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
