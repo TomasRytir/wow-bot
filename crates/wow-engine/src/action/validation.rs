@@ -137,6 +137,7 @@ fn validate_bank_keep_item_ids(
     }
 }
 
+#[cfg(test)]
 fn validate_command(
     snapshot: &Snapshot,
     command: &GameplayCommand,
