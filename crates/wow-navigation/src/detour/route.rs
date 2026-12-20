@@ -27,12 +27,12 @@ pub(super) fn wow_grid(x: f32, y: f32) -> Result<(i32, i32)> {
     if !x.is_finite() || !y.is_finite() {
         bail!("navigation position is not finite");
     }
-    let grid_x = (32.0 - x / WOW_GRID_SIZE) as i32;
-    let grid_y = (32.0 - y / WOW_GRID_SIZE) as i32;
-    if !(0..64).contains(&grid_x) || !(0..64).contains(&grid_y) {
-        bail!("navigation position is outside the extracted map grid");
-    }
-    Ok((grid_x, grid_y))
+    let index = |world| {
+        crate::terrain::grid_coordinate(world)
+            .map(|grid| grid as i32)
+            .map_err(|_| anyhow::anyhow!("navigation position is outside the extracted map grid"))
+    };
+    Ok((index(x)?, index(y)?))
 }
 
 pub(super) fn route_endpoint(end: (f32, f32, f32)) -> Result<DetourPoint> {

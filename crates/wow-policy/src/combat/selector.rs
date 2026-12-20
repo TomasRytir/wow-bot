@@ -105,10 +105,10 @@ pub fn select(snapshot: &Snapshot, target: EntityId) -> CombatDecision {
 
     let hunter_melee = hunter_prefers_melee_weapon_attack(snapshot, class_id, target);
     let now_ms = Millis::wall_clock_now().0;
-    if !hunter_melee {
-        if let Some(spell) = select_ranged_attack_fallback(snapshot, class_id, target, now_ms) {
-            return CombatDecision::Cast { spell, target };
-        }
+    if !hunter_melee
+        && let Some(spell) = select_ranged_attack_fallback(snapshot, class_id, target, now_ms)
+    {
+        return CombatDecision::Cast { spell, target };
     }
     if is_wand_caster(class_id) && has_equipped_wand(snapshot) {
         return CombatDecision::Wand { target };
@@ -652,8 +652,8 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
                             .is_none_or(|remaining| remaining > 500)
                 })
             });
-        if owns_buff {
-            if let Some(spell) = offensive.iter().copied().find(|spell| {
+        if owns_buff
+            && let Some(spell) = offensive.iter().copied().find(|spell| {
                 snapshot.state.capabilities.spells.contains(spell)
                     && crate::combat::readiness::check_spell_readiness(
                         snapshot,
@@ -662,9 +662,9 @@ fn select_combat_utility(snapshot: &Snapshot, target: EntityId) -> Option<(u32, 
                         now_ms,
                     )
                     .is_ok()
-            }) {
-                return Some((spell, enemy.id));
-            }
+            })
+        {
+            return Some((spell, enemy.id));
         }
     }
 
@@ -1364,14 +1364,14 @@ mod tests {
                         CombatDecision::Cast { spell, target },
                         "class={class_id}, tree={tree}, power={power_type}"
                     );
-                } else if let Some(metadata) = crate::combat::spells::metadata(spell) {
-                    if metadata.requirements.target_creature_type != 0 {
-                        assert_ne!(
-                            decision,
-                            CombatDecision::Cast { spell, target },
-                            "class={class_id}, tree={tree}, power={power_type} must not guess target creature type"
-                        );
-                    }
+                } else if let Some(metadata) = crate::combat::spells::metadata(spell)
+                    && metadata.requirements.target_creature_type != 0
+                {
+                    assert_ne!(
+                        decision,
+                        CombatDecision::Cast { spell, target },
+                        "class={class_id}, tree={tree}, power={power_type} must not guess target creature type"
+                    );
                 }
             }
         }

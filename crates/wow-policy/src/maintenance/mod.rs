@@ -1221,9 +1221,7 @@ fn ranged_ammo_maintenance(
     if ranged.ammo_type == 0 || ranged.delay_ms == 0 {
         return None;
     }
-    let Some(_player_level) = snapshot.state.entities.0.get(&player)?.level else {
-        return None;
-    };
+    snapshot.state.entities.0.get(&player)?.level?;
 
     // Unknown bag templates can hide compatible ammo, so wait until the
     // authoritative inventory snapshot is fully classified before restocking.
@@ -1687,8 +1685,7 @@ fn gear_upgrade(
     let class = snapshot.state.capabilities.class_id?;
     if let Some(destination_slot) =
         (19u8..=22).find(|slot| !inventory.equipped_items.contains_key(slot))
-    {
-        if let Some(candidate) = inventory
+        && let Some(candidate) = inventory
             .instances
             .values()
             .filter(|instance| instance.backpack_slot >= 23 && instance.count > 0)
@@ -1701,14 +1698,13 @@ fn gear_upgrade(
                 .then_some((metadata.container_slots, instance))
             })
             .max_by_key(|(slots, _)| *slots)
-        {
-            return Some(MaintenanceDecision::EquipItem {
-                item: candidate.1.item,
-                item_guid: candidate.1.guid,
-                destination_slot,
-                player,
-            });
-        }
+    {
+        return Some(MaintenanceDecision::EquipItem {
+            item: candidate.1.item,
+            item_guid: candidate.1.guid,
+            destination_slot,
+            player,
+        });
     }
     let mut best: Option<(f32, u32, EntityId, u8)> = None;
     for instance in inventory
@@ -2014,7 +2010,7 @@ fn warlock_pet_care(
     }
 
     let spell = preferred_warlock_demon_spells(snapshot)
-        .into_iter()
+        .iter()
         .find(|spell| {
             snapshot.state.capabilities.spells.contains(spell)
                 && crate::combat::readiness::check_spell_readiness(

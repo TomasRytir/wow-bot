@@ -11,11 +11,7 @@ impl RiskEvidence {
         now.duration_since(self.observed_at) <= self.ttl
     }
 }
-pub fn bounded_current<'a>(
-    evidence: &'a [RiskEvidence],
-    now: Instant,
-    max: usize,
-) -> Vec<&'a RiskEvidence> {
+pub fn bounded_current(evidence: &[RiskEvidence], now: Instant, max: usize) -> Vec<&RiskEvidence> {
     evidence
         .iter()
         .rev()

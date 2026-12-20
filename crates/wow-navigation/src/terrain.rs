@@ -66,10 +66,11 @@ impl TerrainSampler {
             .tiles
             .lock()
             .map_err(|_| NavigationError::MissingNavigationData)?;
-        if cache.len() >= 64 && !cache.contains_key(&path) {
-            if let Some(old) = cache.keys().next().cloned() {
-                cache.remove(&old);
-            }
+        if cache.len() >= 64
+            && !cache.contains_key(&path)
+            && let Some(old) = cache.keys().next().cloned()
+        {
+            cache.remove(&old);
         }
         cache.insert(path, tile.clone());
         Ok(tile)
@@ -82,15 +83,17 @@ pub(crate) fn map_tile_path(
     x: f32,
     y: f32,
 ) -> Result<PathBuf, NavigationError> {
-    if !x.is_finite() || !y.is_finite() {
-        return Err(NavigationError::InvalidCoordinate);
-    }
-    let gx = (32.0 - x / GRID_SIZE) as i32;
-    let gy = (32.0 - y / GRID_SIZE) as i32;
-    if !(0..64).contains(&gx) || !(0..64).contains(&gy) {
-        return Err(NavigationError::InvalidCoordinate);
-    }
+    let gx = grid_coordinate(x)? as i32;
+    let gy = grid_coordinate(y)? as i32;
     Ok(root.join(format!("{map:03}{gx:02}{gy:02}.map")))
+}
+
+pub(crate) fn grid_coordinate(world: f32) -> Result<f32, NavigationError> {
+    let grid = 32.0 - world / GRID_SIZE;
+    (0.0..64.0)
+        .contains(&grid)
+        .then_some(grid)
+        .ok_or(NavigationError::InvalidCoordinate)
 }
 
 enum HeightGrid {
@@ -156,32 +159,21 @@ impl TerrainTile {
     }
 
     fn height(&self, world_x: f32, world_y: f32) -> Result<f32, NavigationError> {
-        let mut x = MAP_RESOLUTION * (32.0 - world_x / GRID_SIZE);
-        let mut y = MAP_RESOLUTION * (32.0 - world_y / GRID_SIZE);
-        if !x.is_finite() || !y.is_finite() {
-            return Err(NavigationError::InvalidCoordinate);
-        }
-        let xi = x as i32;
-        let yi = y as i32;
-        x -= xi as f32;
-        y -= yi as f32;
-        let row = (xi & 127) as usize;
-        let col = (yi & 127) as usize;
-        let v9 = row * 129 + col;
-        let v8 = row * 128 + col;
+        let x = MAP_RESOLUTION * grid_coordinate(world_x)?;
+        let y = MAP_RESOLUTION * grid_coordinate(world_y)?;
         let value = match &self.heights {
             HeightGrid::Flat => self.base,
             HeightGrid::U8 {
                 v9: a,
                 v8: b,
                 scale,
-            } => sample_height(a, b, v9, v8, x, y, *scale, self.base),
+            } => sample_height(a, b, x, y, *scale, self.base),
             HeightGrid::U16 {
                 v9: a,
                 v8: b,
                 scale,
-            } => sample_height(a, b, v9, v8, x, y, *scale, self.base),
-            HeightGrid::Float { v9: a, v8: b } => sample_height(a, b, v9, v8, x, y, 1.0, 0.0),
+            } => sample_height(a, b, x, y, *scale, self.base),
+            HeightGrid::Float { v9: a, v8: b } => sample_height(a, b, x, y, 1.0, 0.0),
         };
         value
             .is_finite()
@@ -193,21 +185,23 @@ impl TerrainTile {
 fn sample_height<T: Copy + Into<f32>>(
     v9: &[T],
     v8: &[T],
-    index9: usize,
-    index8: usize,
     x: f32,
     y: f32,
     scale: f32,
     base: f32,
 ) -> f32 {
+    let row = x as usize % 128;
+    let col = y as usize % 128;
+    let index9 = row * 129 + col;
+    let index8 = row * 128 + col;
     interpolate(
         v9[index9].into(),
         v9[index9 + 129].into(),
         v9[index9 + 1].into(),
         v9[index9 + 130].into(),
         v8[index8].into(),
-        x,
-        y,
+        x.fract(),
+        y.fract(),
     ) * scale
         + base
 }
@@ -268,7 +262,7 @@ fn read_le_vec<const WIDTH: usize, T>(
         .chunks_exact(WIDTH)
         .map(|chunk| {
             <[u8; WIDTH]>::try_from(chunk)
-                .map(|bytes| decode(bytes))
+                .map(&decode)
                 .map_err(|_| NavigationError::MissingNavigationData)
         })
         .collect()
@@ -278,6 +272,40 @@ fn read_le_vec<const WIDTH: usize, T>(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn tile_bounds_are_checked_before_truncation() {
+        let root = Path::new("maps");
+        let edge = GRID_SIZE * 32.0;
+        assert_eq!(
+            map_tile_path(root, 1, edge, edge).unwrap(),
+            root.join("0010000.map")
+        );
+        for bad in [edge + 1.0, -edge, f32::NAN, f32::INFINITY] {
+            for (x, y) in [(bad, 0.0), (0.0, bad)] {
+                assert_eq!(
+                    map_tile_path(root, 1, x, y),
+                    Err(NavigationError::InvalidCoordinate)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_wraps_to_tile_local_cells_and_preserves_scale() {
+        let mut corners = vec![0_u8; 129 * 129];
+        let mut centers = vec![0_u8; 128 * 128];
+        corners[127 * 129 + 1] = 4;
+        centers[127 * 128 + 1] = 7;
+        assert_eq!(
+            sample_height(&corners, &centers, 255.0, 129.0, 2.0, 1.0),
+            9.0
+        );
+        assert_eq!(
+            sample_height(&corners, &centers, 255.5, 129.5, 2.0, 1.0),
+            15.0
+        );
+    }
 
     #[test]
     fn flat_azerothcore_tile_returns_ground_height() {

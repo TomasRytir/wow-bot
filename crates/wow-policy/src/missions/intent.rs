@@ -5,7 +5,7 @@ pub trait MissionPolicy {
     fn choose(&self, mission: &Mission, state: &Snapshot) -> StrategicIntent;
 }
 
-pub fn exact_name_scope<'a>(mission: &'a Mission) -> Option<&'a str> {
+pub fn exact_name_scope(mission: &Mission) -> Option<&str> {
     match &mission.intent {
         MissionIntent::Gather { resource } => Some(resource),
         MissionIntent::Grind { creature } => Some(creature),

@@ -192,18 +192,17 @@ pub fn resolve_with_exclusions(
                     activation_spell: static_hints::quest_tool_activation_spell(quest),
                 };
             }
-            if let Some(player) = player {
-                if let Some(destination) =
+            if let Some(player) = player
+                && let Some(destination) =
                     static_hints::nearest_quest_tool(quest, player.map, player.point)
-                {
-                    return ObjectiveResolution::QuestToolSearch {
-                        destination: WorldPosition {
-                            map: player.map,
-                            point: destination,
-                            orientation: 0.0,
-                        },
-                    };
-                }
+            {
+                return ObjectiveResolution::QuestToolSearch {
+                    destination: WorldPosition {
+                        map: player.map,
+                        point: destination,
+                        orientation: 0.0,
+                    },
+                };
             }
         }
     }
@@ -241,18 +240,18 @@ pub fn resolve_with_exclusions(
                         name: rule.name.as_str(),
                     });
             }
-            if target.kind == QuestTargetKind::Creature && snapshot.state.control.mover.is_some() {
-                if let Some(spell) = static_hints::observed_control_spells_for_target(target.entry)
+            if target.kind == QuestTargetKind::Creature
+                && snapshot.state.control.mover.is_some()
+                && let Some(spell) = static_hints::observed_control_spells_for_target(target.entry)
                     .iter()
                     .copied()
                     .find(|spell| snapshot.state.control.abilities.contains(spell))
-                {
-                    return ObjectiveResolution::GroundedControlledSpell {
-                        objective: index,
-                        target: entity.id,
-                        spell,
-                    };
-                }
+            {
+                return ObjectiveResolution::GroundedControlledSpell {
+                    objective: index,
+                    target: entity.id,
+                    spell,
+                };
             }
             return match target.kind {
                 QuestTargetKind::Creature => ObjectiveResolution::GroundedCreature {

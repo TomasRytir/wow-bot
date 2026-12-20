@@ -17,16 +17,9 @@ pub trait RoutePlanner: Send + Sync {
     fn plan(&self, from: Vec3, to: Vec3) -> Result<Route, NavigationError>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DirectPlanner {
     pub navigation_data_available: bool,
-}
-impl Default for DirectPlanner {
-    fn default() -> Self {
-        Self {
-            navigation_data_available: false,
-        }
-    }
 }
 impl RoutePlanner for DirectPlanner {
     fn plan(&self, from: Vec3, to: Vec3) -> Result<Route, NavigationError> {

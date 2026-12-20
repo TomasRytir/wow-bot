@@ -287,16 +287,14 @@ pub fn nearby_training_decision(
         .active_position(state.state.position.player);
     trainers.sort_by(|left, right| {
         let distance = |trainer: &wow_domain::EntityId| {
+            let target = state
+                .state
+                .entities
+                .0
+                .get(trainer)
+                .and_then(|entity| entity.position);
             position
-                .and_then(|player| {
-                    state
-                        .state
-                        .entities
-                        .0
-                        .get(trainer)?
-                        .position
-                        .map(|target| (player, target))
-                })
+                .zip(target)
                 .map(|(player, target)| player.point.distance(target.point))
                 .unwrap_or(f32::INFINITY)
         };

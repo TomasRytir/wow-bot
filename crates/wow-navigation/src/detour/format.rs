@@ -27,7 +27,6 @@ pub(super) const LINK_BYTES: usize = 16;
 pub(super) const EXTERNAL_LINK: u16 = 0x8000;
 pub(super) const NAV_GROUND: u16 = 0x01;
 pub(super) const NAV_WATER: u16 = 0x08;
-pub(super) const WOW_GRID_SIZE: f32 = 533.333_3;
 pub(super) const MAX_ROUTE_TILES: usize = 36;
 pub(super) const PORTAL_EPSILON: f32 = 0.05;
 

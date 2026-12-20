@@ -14,10 +14,10 @@ pub fn can_craft(state: &Snapshot, req: &RecipeRequirement) -> bool {
     if !state.state.professions.known_recipes.contains(&req.recipe) {
         return false;
     }
-    if let Some((skill, required)) = req.skill {
-        if state.state.professions.skill(skill) < required {
-            return false;
-        }
+    if let Some((skill, required)) = req.skill
+        && state.state.professions.skill(skill) < required
+    {
+        return false;
     }
     req.reagents
         .iter()
