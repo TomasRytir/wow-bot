@@ -308,7 +308,7 @@ fn combat_item_command(
 enum PendingQuestAction {
     Combat {
         target: EntityId,
-        target_state: Option<wow_state::entities::EntityState>,
+        target_state: Option<Box<wow_state::entities::EntityState>>,
         started: Instant,
         cycle: Duration,
     },
@@ -402,6 +402,30 @@ struct ActivePlayerRecovery {
     aura_seen: bool,
 }
 
+type SearchKey = (u32, usize, u32);
+
+fn inventory_totals(items: &[wow_state::inventory::InventoryItemInstance]) -> BTreeMap<u32, u32> {
+    let mut totals = BTreeMap::<u32, u32>::new();
+    for instance in items {
+        let count = totals.entry(instance.item).or_default();
+        *count = count.saturating_add(instance.count);
+    }
+    totals
+}
+
+fn inventory_increases(
+    current: &BTreeMap<u32, u32>,
+    previous: &BTreeMap<u32, u32>,
+) -> BTreeMap<u32, u32> {
+    current
+        .iter()
+        .filter_map(|(&item, &count)| {
+            let increase = count.saturating_sub(previous.get(&item).copied().unwrap_or_default());
+            (increase > 0).then_some((item, increase))
+        })
+        .collect()
+}
+
 pub struct LaneEngine {
     pub state: LaneState,
     rx: mpsc::Receiver<LaneMessage>,
@@ -425,11 +449,11 @@ pub struct LaneEngine {
     assumed_facing: Option<(EntityId, f32, Instant)>,
     pending_quest_action: Option<PendingQuestAction>,
     interaction_retry_after: BTreeMap<(u32, EntityId), (u8, Instant)>,
-    search_attempts: BTreeMap<(u32, usize, u32), BTreeSet<(u32, u32, u32)>>,
+    search_attempts: BTreeMap<SearchKey, BTreeSet<(u32, u32, u32)>>,
     quest_start_search_attempts: BTreeSet<(u32, u32, u32, u32)>,
-    search_retry_after: BTreeMap<(u32, usize, u32), Instant>,
+    search_retry_after: BTreeMap<SearchKey, Instant>,
     combat_target_retry_after: BTreeMap<EntityId, Instant>,
-    search_roam_cursor: BTreeMap<(u32, usize, u32), u8>,
+    search_roam_cursor: BTreeMap<SearchKey, u8>,
     current_work: Option<QuestWorkRuntime>,
     last_wait_reason: Option<String>,
     last_dispatch: DispatchOutcome,
@@ -818,29 +842,10 @@ impl LaneEngine {
                 match &o {
                     ProtocolObservation::InventoryInstances { items } => {
                         let before = &self.state.authoritative.inventory.items;
-                        let mut after = std::collections::BTreeMap::<u32, u32>::new();
-                        for instance in items {
-                            *after.entry(instance.item).or_default() += u32::from(instance.count);
-                        }
+                        let after = inventory_totals(items);
                         if before != &after {
-                            let gained: std::collections::BTreeMap<_, _> = after
-                                .iter()
-                                .filter_map(|(item, count)| {
-                                    let increase = count.saturating_sub(
-                                        before.get(item).copied().unwrap_or_default(),
-                                    );
-                                    (increase > 0).then_some((*item, increase))
-                                })
-                                .collect();
-                            let lost: std::collections::BTreeMap<_, _> = before
-                                .iter()
-                                .filter_map(|(item, count)| {
-                                    let decrease = count.saturating_sub(
-                                        after.get(item).copied().unwrap_or_default(),
-                                    );
-                                    (decrease > 0).then_some((*item, decrease))
-                                })
-                                .collect();
+                            let gained = inventory_increases(&after, before);
+                            let lost = inventory_increases(before, &after);
                             tracing::info!(
                                 lane=?self.state.lane,
                                 stacks=items.len(),
@@ -1179,26 +1184,23 @@ impl LaneEngine {
                         .insert(*giver, (1, Instant::now() + giver_retry_delay(1)));
                     tracing::info!(lane=?self.state.lane, ?giver, offer_count, "authoritative quest-giver list response received");
                 }
-                if let ProtocolObservation::QuestProgress { quest, .. } = &o {
-                    if self
+                if let ProtocolObservation::QuestProgress { quest, .. } = &o
+                    && self
                         .pending_accept
                         .is_some_and(|(pending_quest, _, _)| pending_quest == *quest)
-                    {
-                        tracing::info!(lane=?self.state.lane, quest, "quest acceptance confirmed by authoritative quest journal");
-                        self.pending_accept = None;
-                    }
+                {
+                    tracing::info!(lane=?self.state.lane, quest, "quest acceptance confirmed by authoritative quest journal");
+                    self.pending_accept = None;
                 }
                 if let ProtocolObservation::QuestTurnInDialog { quest, .. }
                 | ProtocolObservation::QuestRemoved { quest }
                 | ProtocolObservation::QuestCompleted { quest } = &o
-                {
-                    if self
+                    && self
                         .pending_turn_in
                         .is_some_and(|(pending_quest, _, _)| pending_quest == *quest)
-                    {
-                        tracing::info!(lane=?self.state.lane, quest, "quest turn-in step confirmed by authoritative server state");
-                        self.pending_turn_in = None;
-                    }
+                {
+                    tracing::info!(lane=?self.state.lane, quest, "quest turn-in step confirmed by authoritative server state");
+                    self.pending_turn_in = None;
                 }
                 let facing_observation = match &o {
                     ProtocolObservation::PlayerPosition { position, .. }
@@ -1830,8 +1832,7 @@ impl LaneEngine {
             }
             if let Some(candidate) = wow_policy::economy::vendor::safe_gray_item_sales(snapshot)
                 .into_iter()
-                .filter(|candidate| !self.bag_relief_rejected_sales.contains(&candidate.guid))
-                .next()
+                .find(|candidate| !self.bag_relief_rejected_sales.contains(&candidate.guid))
             {
                 let sent = self
                     .propose_command(
@@ -1876,7 +1877,6 @@ impl LaneEngine {
                 orientation: 0.0,
             },
             5.0,
-            None,
             None,
             PlanOrigin::SystemPolicy,
             work,
@@ -1939,7 +1939,7 @@ impl LaneEngine {
                 matching_nodes
                     .iter()
                     .find(|node| node.entry_id == entity.entry)
-                    .is_none_or(|node| learned_skill(node))
+                    .is_none_or(&learned_skill)
             })
             .min_by_key(|entity| entity.id);
         if let Some(target) = target {
@@ -3103,7 +3103,6 @@ impl LaneEngine {
             destination,
             5.0,
             None,
-            None,
             PlanOrigin::SystemPolicy,
             work,
             MovementPurpose::ProfessionTrainer,
@@ -3121,18 +3120,12 @@ impl LaneEngine {
             return None;
         }
         let now = Instant::now();
-        let Some(destination) =
-            remembered_class_trainer_destination(snapshot, &self.remembered_class_trainers, now)
-        else {
-            return None;
-        };
-        let Some(position) = snapshot
+        let destination =
+            remembered_class_trainer_destination(snapshot, &self.remembered_class_trainers, now)?;
+        let position = snapshot
             .state
             .control
-            .active_position(snapshot.state.position.player)
-        else {
-            return None;
-        };
+            .active_position(snapshot.state.position.player)?;
         if destination.point.distance(position.point) <= 5.0 {
             self.class_trainer_travel_retry_after = Some(now + CLASS_TRAINER_TRAVEL_RETRY);
             return None;
@@ -3146,7 +3139,6 @@ impl LaneEngine {
         self.queue_world_movement(
             destination,
             5.0,
-            None,
             None,
             PlanOrigin::SystemPolicy,
             work,
@@ -3289,7 +3281,7 @@ impl LaneEngine {
         let banker = wow_policy::economy::bank::trusted_nearby_bankers(snapshot)
             .into_iter()
             .next()?;
-        let Some(candidate) = wow_policy::economy::bank::profession_material_deposit_candidates(
+        let candidate = wow_policy::economy::bank::profession_material_deposit_candidates(
             snapshot,
             banker,
             &wow_policy::economy::bank::protected_item_id_set(
@@ -3297,9 +3289,7 @@ impl LaneEngine {
             ),
         )
         .into_iter()
-        .next() else {
-            return None;
-        };
+        .next()?;
 
         if !snapshot.state.inventory.bank.authoritative
             || snapshot.state.inventory.bank.banker != Some(banker)
@@ -3415,22 +3405,17 @@ impl LaneEngine {
         {
             return None;
         }
-        let Some(destination) = wow_policy::economy::bank::remembered_banker_destination(
+        let destination = wow_policy::economy::bank::remembered_banker_destination(
             snapshot,
             &self.remembered_bankers,
             now,
             BANKER_MEMORY_MAX_AGE,
             BANKER_DETOUR_RADIUS_YARDS,
-        ) else {
-            return None;
-        };
-        let Some(position) = snapshot
+        )?;
+        let position = snapshot
             .state
             .control
-            .active_position(snapshot.state.position.player)
-        else {
-            return None;
-        };
+            .active_position(snapshot.state.position.player)?;
         if destination.point.distance(position.point)
             <= wow_policy::economy::bank::BANK_INTERACTION_RANGE_YARDS
         {
@@ -3446,7 +3431,6 @@ impl LaneEngine {
         self.queue_world_movement(
             destination,
             wow_policy::economy::bank::BANK_INTERACTION_RANGE_YARDS,
-            None,
             None,
             PlanOrigin::SystemPolicy,
             work,
@@ -4004,7 +3988,6 @@ impl LaneEngine {
             },
             5.0,
             None,
-            None,
             PlanOrigin::SystemPolicy,
             work,
             MovementPurpose::RepairVendor,
@@ -4018,7 +4001,6 @@ impl LaneEngine {
         destination: Vec3,
         acceptable_range: f32,
         resume: Option<GameplayCommand>,
-        resume_pending: Option<PendingQuestAction>,
         resume_origin: PlanOrigin,
         work: QuestWorkRuntime,
         purpose: MovementPurpose,
@@ -4038,7 +4020,6 @@ impl LaneEngine {
             },
             acceptable_range,
             resume,
-            resume_pending,
             resume_origin,
             work,
             purpose,
@@ -4053,7 +4034,6 @@ impl LaneEngine {
         destination: WorldPosition,
         acceptable_range: f32,
         resume: Option<GameplayCommand>,
-        resume_pending: Option<PendingQuestAction>,
         resume_origin: PlanOrigin,
         work: QuestWorkRuntime,
         purpose: MovementPurpose,
@@ -4092,7 +4072,7 @@ impl LaneEngine {
             destination_map_known: true,
             acceptable_range,
             resume,
-            resume_pending,
+            resume_pending: None,
             resume_origin,
             work,
             last_step: None,
@@ -4171,7 +4151,6 @@ impl LaneEngine {
         self.queue_world_movement(
             self.local_world_position(destination),
             QUEST_SEARCH_ARRIVAL_RANGE,
-            None,
             None,
             PlanOrigin::SystemPolicy,
             work,
@@ -4368,21 +4347,19 @@ impl LaneEngine {
             );
             if let Some((refreshed_destination, acceptable_range)) =
                 current_loot_approach(&snapshot, *target)
-            {
-                if movement.destination.map != refreshed_destination.map
+                && (movement.destination.map != refreshed_destination.map
                     || movement
                         .destination
                         .point
                         .distance(refreshed_destination.point)
-                        > 0.5
-                {
-                    movement.destination = refreshed_destination;
-                    movement.runtime.destination = refreshed_destination;
-                    movement.acceptable_range = acceptable_range;
-                    movement.last_step = None;
-                    self.cancel_route_job();
-                    tracing::info!(lane=?self.state.lane, ?target, destination=?refreshed_destination, "refreshed corpse approach from current target position");
-                }
+                        > 0.5)
+            {
+                movement.destination = refreshed_destination;
+                movement.runtime.destination = refreshed_destination;
+                movement.acceptable_range = acceptable_range;
+                movement.last_step = None;
+                self.cancel_route_job();
+                tracing::info!(lane=?self.state.lane, ?target, destination=?refreshed_destination, "refreshed corpse approach from current target position");
             }
         }
         if player.map != movement.destination.map || movement.transport.is_some() {
@@ -5221,7 +5198,6 @@ impl LaneEngine {
                     start.location,
                     QUEST_START_ARRIVAL_RANGE,
                     Some(GameplayCommand::QueryQuestGivers),
-                    None,
                     PlanOrigin::SystemPolicy,
                     work,
                     MovementPurpose::SearchArea,
@@ -5303,7 +5279,7 @@ impl LaneEngine {
                 self.waiting(format!(
                     "quest {quest} is waiting for authoritative definition"
                 ));
-                return true;
+                true
             }
             ObjectiveResolution::GroundedCreature { objective, target } => {
                 self.set_work(QuestWorkKey::CombatObjective {
@@ -5443,7 +5419,7 @@ impl LaneEngine {
                     target,
                 });
                 self.waiting(format!("quest {quest} needs {name} for target {target}, but the spell is not in the observed spellbook"));
-                return true;
+                true
             }
             ObjectiveResolution::GroundedControlledSpell {
                 objective,
@@ -5515,12 +5491,11 @@ impl LaneEngine {
                     destination.point,
                     QUEST_TOOL_SEARCH_RANGE,
                     None,
-                    None,
                     PlanOrigin::SystemPolicy,
                     work,
                     MovementPurpose::SearchArea,
                 );
-                return true;
+                true
             }
             ObjectiveResolution::GroundedItemCreature { item, target, dead } => {
                 self.set_work(QuestWorkKey::CollectItem { quest, item });
@@ -5609,7 +5584,6 @@ impl LaneEngine {
                         destination,
                         QUEST_SEARCH_ARRIVAL_RANGE,
                         None,
-                        None,
                         PlanOrigin::SystemPolicy,
                         work,
                         MovementPurpose::SearchArea,
@@ -5640,7 +5614,7 @@ impl LaneEngine {
                 };
                 tracing::info!(lane=?self.state.lane, quest, objective, work_id=?work.id, %source, x=destination.x, y=destination.y, "quest scheduler starting bounded objective-area travel");
                 self.queue_search_movement(destination, work).await;
-                return true;
+                true
             }
             ObjectiveResolution::ItemCollection {
                 item,
@@ -5683,11 +5657,11 @@ impl LaneEngine {
                     tracing::info!(lane=?self.state.lane, quest, item, current, required, work_id=?work.id, x=destination.x, y=destination.y, "quest item objective using AzerothCore loot-source search hint");
                     self.queue_search_movement(destination, work).await;
                 }
-                return true;
+                true
             }
             ObjectiveResolution::NoSupportedObjective => {
                 self.waiting(format!("quest {quest} has no remaining supported objective in the authoritative definition"));
-                return true;
+                true
             }
         }
     }
@@ -5826,7 +5800,6 @@ impl LaneEngine {
                     destination,
                     TURN_IN_SEARCH_RANGE,
                     Some(GameplayCommand::QueryQuestGivers),
-                    None,
                     PlanOrigin::SystemPolicy,
                     work,
                     MovementPurpose::SearchArea,
@@ -5841,10 +5814,10 @@ impl LaneEngine {
     }
 
     fn set_work(&mut self, key: QuestWorkKey) -> QuestWorkRuntime {
-        if let Some(work) = &self.current_work {
-            if work.key == key {
-                return work.clone();
-            }
+        if let Some(work) = &self.current_work
+            && work.key == key
+        {
+            return work.clone();
         }
         let work = QuestWorkRuntime {
             id: QuestWorkId(self.next_work),
@@ -5897,17 +5870,7 @@ impl LaneEngine {
             }
             return;
         }
-        let key = match &movement.work.key {
-            QuestWorkKey::TravelToObjective {
-                quest, objective, ..
-            } => (*quest, *objective, 0),
-            QuestWorkKey::CollectItem { quest, item } => (*quest, usize::MAX, *item),
-            _ => return,
-        };
-        self.search_attempts
-            .entry(key)
-            .or_default()
-            .insert(search_point_key(movement.destination.point));
+        self.record_objective_search_attempt(movement);
     }
 
     fn record_failed_search_destination(&mut self, movement: &PendingMovement) {
@@ -5928,6 +5891,10 @@ impl LaneEngine {
                 ));
             return;
         }
+        self.record_objective_search_attempt(movement);
+    }
+
+    fn record_objective_search_attempt(&mut self, movement: &PendingMovement) {
         let key = match &movement.work.key {
             QuestWorkKey::TravelToObjective {
                 quest, objective, ..
@@ -5992,15 +5959,13 @@ impl LaneEngine {
     fn defer_quest_interaction(&mut self, quest: u32, target: EntityId) -> (u8, Duration) {
         if !self.interaction_retry_after.contains_key(&(quest, target))
             && self.interaction_retry_after.len() >= MAX_INTERACTION_RETRIES
-        {
-            if let Some(oldest) = self
+            && let Some(oldest) = self
                 .interaction_retry_after
                 .iter()
                 .min_by_key(|(_, (_, until))| *until)
                 .map(|(key, _)| *key)
-            {
-                self.interaction_retry_after.remove(&oldest);
-            }
+        {
+            self.interaction_retry_after.remove(&oldest);
         }
         let attempts = self
             .interaction_retry_after
@@ -6024,7 +5989,7 @@ impl LaneEngine {
 
     fn next_search_destination(
         &mut self,
-        key: (u32, usize, u32),
+        key: SearchKey,
         candidates: &[Vec3],
         reached: Option<Vec3>,
     ) -> Option<Vec3> {
@@ -6055,7 +6020,7 @@ impl LaneEngine {
         None
     }
 
-    fn next_search_roam_destination(&mut self, key: (u32, usize, u32), origin: Vec3) -> Vec3 {
+    fn next_search_roam_destination(&mut self, key: SearchKey, origin: Vec3) -> Vec3 {
         let cursor = self.search_roam_cursor.entry(key).or_default();
         let angle = f32::from(*cursor % 8) * std::f32::consts::FRAC_PI_4;
         *cursor = cursor.wrapping_add(1);
@@ -6121,7 +6086,7 @@ impl LaneEngine {
                         .0
                         .get(&target)
                         .cloned()
-                        .or(target_state);
+                        .or_else(|| target_state.map(|state| *state));
                     if let Some(corpse) = &mut corpse {
                         corpse.mark_dead();
                         if relocate_moved_mob_corpse(&self.state.authoritative, corpse) {
@@ -6425,14 +6390,14 @@ impl LaneEngine {
             Ok(selected) => selected,
             Err(reason) => {
                 let source = if recovery { "survival" } else { "quest" };
-                let details = (reason == "no_safe_offensive_fallback")
-                    .then(|| {
-                        format!(
-                            "; combat diagnostics: {}",
-                            wow_policy::combat::selector::deferred_diagnostics(&snapshot, target)
-                        )
-                    })
-                    .unwrap_or_default();
+                let details = if reason == "no_safe_offensive_fallback" {
+                    format!(
+                        "; combat diagnostics: {}",
+                        wow_policy::combat::selector::deferred_diagnostics(&snapshot, target)
+                    )
+                } else {
+                    String::new()
+                };
                 self.waiting(format!(
                     "{source} combat against {target} deferred: {reason}{details}"
                 ));
@@ -6578,7 +6543,14 @@ impl LaneEngine {
     fn combat_pending(&self, target: EntityId, cycle: Duration) -> PendingQuestAction {
         PendingQuestAction::Combat {
             target,
-            target_state: self.state.authoritative.entities.0.get(&target).cloned(),
+            target_state: self
+                .state
+                .authoritative
+                .entities
+                .0
+                .get(&target)
+                .cloned()
+                .map(Box::new),
             started: Instant::now(),
             cycle,
         }
@@ -6901,7 +6873,6 @@ impl LaneEngine {
             destination,
             acceptable_range,
             Some(resume),
-            None,
             origin,
             work,
             purpose,
@@ -7082,59 +7053,57 @@ impl LaneEngine {
             }
         }
 
-        if let Some(profile) = crate::action::spatial::profile(&original_command) {
-            if let Some((correction, attempts)) =
+        if let Some(profile) = crate::action::spatial::profile(&original_command)
+            && let Some((correction, attempts)) =
                 self.server_range_recovery.get(&profile.target).copied()
-            {
-                let Some(mover) = crate::action::spatial::active_mover(&snapshot) else {
-                    self.waiting(
-                        "server range recovery is waiting for authoritative mover position"
-                            .to_owned(),
-                    );
-                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
-                    return true;
-                };
-                let Some(target_position) =
-                    crate::action::spatial::target_position(&snapshot, profile.target)
-                else {
-                    self.waiting(format!(
-                        "server range recovery is waiting for target {:?} position",
-                        profile.target
-                    ));
-                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
-                    return true;
-                };
-                let attempt = attempts.saturating_sub(1);
-                let Some(destination) = crate::action::spatial::server_range_reposition(
-                    mover,
-                    target_position,
-                    correction,
-                    attempt,
-                ) else {
-                    self.waiting(format!(
-                        "server range recovery cannot derive a safe reposition for {:?}",
-                        profile.target
-                    ));
-                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
-                    return true;
-                };
-                self.server_range_recovery.remove(&profile.target);
-                self.defer_spatial_movement(
-                    destination,
-                    0.75,
-                    original_command,
-                    action_origin,
-                    "server range recovery",
+        {
+            let Some(mover) = crate::action::spatial::active_mover(&snapshot) else {
+                self.waiting(
+                    "server range recovery is waiting for authoritative mover position".to_owned(),
                 );
+                self.last_dispatch = DispatchOutcome::DeferredSpatial;
                 return true;
-            }
+            };
+            let Some(target_position) =
+                crate::action::spatial::target_position(&snapshot, profile.target)
+            else {
+                self.waiting(format!(
+                    "server range recovery is waiting for target {:?} position",
+                    profile.target
+                ));
+                self.last_dispatch = DispatchOutcome::DeferredSpatial;
+                return true;
+            };
+            let attempt = attempts.saturating_sub(1);
+            let Some(destination) = crate::action::spatial::server_range_reposition(
+                mover,
+                target_position,
+                correction,
+                attempt,
+            ) else {
+                self.waiting(format!(
+                    "server range recovery cannot derive a safe reposition for {:?}",
+                    profile.target
+                ));
+                self.last_dispatch = DispatchOutcome::DeferredSpatial;
+                return true;
+            };
+            self.server_range_recovery.remove(&profile.target);
+            self.defer_spatial_movement(
+                destination,
+                0.75,
+                original_command,
+                action_origin,
+                "server range recovery",
+            );
+            return true;
         }
 
         // Normal deterministic range comes before LOS and facing.
         let normal_range_blocked =
             crate::action::spatial::movement_requirement(&snapshot, &original_command).is_some();
-        if !normal_range_blocked {
-            if let Some(requirement) =
+        if !normal_range_blocked
+            && let Some(requirement) =
                 crate::action::spatial::line_of_sight_requirement(&original_command, |target| {
                     if self.los_blocked.contains(&target) {
                         crate::action::spatial::LineOfSightStatus::Blocked
@@ -7142,53 +7111,49 @@ impl LaneEngine {
                         crate::action::spatial::LineOfSightStatus::Unknown
                     }
                 })
-            {
-                let Some(mover) = crate::action::spatial::active_mover(&snapshot) else {
-                    self.waiting(
-                        "line-of-sight recovery is waiting for authoritative mover position"
-                            .to_owned(),
-                    );
-                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
-                    return true;
-                };
-                let Some(target_position) =
-                    crate::action::spatial::target_position(&snapshot, requirement.target)
-                else {
-                    self.waiting(format!(
-                        "line-of-sight recovery is waiting for target {:?} position",
-                        requirement.target
-                    ));
-                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
-                    return true;
-                };
-                let attempt = self
-                    .los_attempts
-                    .get(&requirement.target)
-                    .copied()
-                    .unwrap_or(1)
-                    .saturating_sub(1);
-                let Some(destination) = crate::action::spatial::line_of_sight_reposition(
-                    mover,
-                    target_position,
-                    attempt,
-                ) else {
-                    self.waiting(format!(
-                        "line-of-sight recovery cannot derive a safe reposition for {:?}",
-                        requirement.target
-                    ));
-                    self.last_dispatch = DispatchOutcome::DeferredSpatial;
-                    return true;
-                };
-                self.los_blocked.remove(&requirement.target);
-                self.defer_spatial_movement(
-                    destination,
-                    0.75,
-                    original_command,
-                    action_origin,
-                    "line-of-sight recovery",
+        {
+            let Some(mover) = crate::action::spatial::active_mover(&snapshot) else {
+                self.waiting(
+                    "line-of-sight recovery is waiting for authoritative mover position".to_owned(),
                 );
+                self.last_dispatch = DispatchOutcome::DeferredSpatial;
                 return true;
-            }
+            };
+            let Some(target_position) =
+                crate::action::spatial::target_position(&snapshot, requirement.target)
+            else {
+                self.waiting(format!(
+                    "line-of-sight recovery is waiting for target {:?} position",
+                    requirement.target
+                ));
+                self.last_dispatch = DispatchOutcome::DeferredSpatial;
+                return true;
+            };
+            let attempt = self
+                .los_attempts
+                .get(&requirement.target)
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1);
+            let Some(destination) =
+                crate::action::spatial::line_of_sight_reposition(mover, target_position, attempt)
+            else {
+                self.waiting(format!(
+                    "line-of-sight recovery cannot derive a safe reposition for {:?}",
+                    requirement.target
+                ));
+                self.last_dispatch = DispatchOutcome::DeferredSpatial;
+                return true;
+            };
+            self.los_blocked.remove(&requirement.target);
+            self.defer_spatial_movement(
+                destination,
+                0.75,
+                original_command,
+                action_origin,
+                "line-of-sight recovery",
+            );
+            return true;
         }
         match finalize(
             &snapshot,
@@ -7646,6 +7611,26 @@ fn is_quest_search_work(movement: &PendingMovement) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_deltas_saturate_and_include_added_and_removed_items() {
+        let stack = |item, count, guid| wow_state::inventory::InventoryItemInstance {
+            item,
+            count,
+            guid: EntityId(guid),
+            ..Default::default()
+        };
+        let after = inventory_totals(&[stack(1, u32::MAX, 1), stack(1, 1, 2), stack(2, 3, 3)]);
+        let before = BTreeMap::from([(1, u32::MAX - 1), (3, 5)]);
+        assert_eq!(
+            inventory_increases(&after, &before),
+            BTreeMap::from([(1, 1), (2, 3)])
+        );
+        assert_eq!(
+            inventory_increases(&before, &after),
+            BTreeMap::from([(3, 5)])
+        );
+    }
 
     fn low_health_recovery_state() -> wow_state::AuthoritativeState {
         let player = EntityId(1);
@@ -9722,7 +9707,6 @@ mod tests {
             Vec3::new(10.0, 2.0, 3.0),
             1.0,
             None,
-            None,
             PlanOrigin::SystemPolicy,
             QuestWorkRuntime {
                 id: QuestWorkId(7),
@@ -9841,7 +9825,6 @@ mod tests {
         engine.queue_movement(
             Vec3::new(100.0, 100.0, 0.0),
             QUEST_SEARCH_ARRIVAL_RANGE,
-            None,
             None,
             PlanOrigin::Deterministic,
             QuestWorkRuntime {
@@ -11324,7 +11307,6 @@ mod tests {
             Vec3::new(20.0, 0.0, 0.0),
             1.0,
             None,
-            None,
             PlanOrigin::SystemPolicy,
             QuestWorkRuntime {
                 id: QuestWorkId(7),
@@ -11485,7 +11467,6 @@ mod tests {
             destination,
             4.0,
             Some(GameplayCommand::Interact(EntityId(8))),
-            None,
             PlanOrigin::SystemPolicy,
             work,
             MovementPurpose::ApproachGroundedTarget,
