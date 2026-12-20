@@ -1053,7 +1053,16 @@ async fn attach_worker(
     disconnect_tx: mpsc::UnboundedSender<String>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, writer) = stream.into_split();
+    supervise_connection(reader, writer, routes, disconnect_tx).await
+}
+
+async fn supervise_connection(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
+    disconnect_tx: mpsc::UnboundedSender<String>,
+) -> Result<()> {
     let hello: WorkerWire = read_frame(&mut reader).await?;
     let (lane, generation) = match hello {
         WorkerWire::Hello { lane, generation } => (lane, generation),
@@ -1085,36 +1094,38 @@ async fn attach_worker(
     let w2p = route.worker_to_proxy.clone();
     tracing::info!(%lane, generation=generation.get(), "worker attached");
 
-    let writer_task = tokio::spawn(async move {
+    // Keep both directions alive across frames. If either ends, drop the
+    // other direction and report the attached worker exactly once.
+    let outbound = async {
         loop {
-            tokio::select! {
-                value = p2w.recv() => match value { Some(v)=>write_frame(&mut writer, &SupervisorWire::Proxy(v)).await?, None=>break },
-                value = commands.recv() => match value { Some(v)=>write_frame(&mut writer, &SupervisorWire::Command(v)).await?, None=>break },
+            let frame = tokio::select! {
+                value = p2w.recv() => SupervisorWire::Proxy(value.context("proxy output route closed")?),
+                value = commands.recv() => SupervisorWire::Command(value.context("worker command route closed")?),
+            };
+            write_frame(&mut writer, &frame).await?;
+        }
+    };
+    let inbound = async {
+        loop {
+            match read_frame::<_, WorkerWire>(&mut reader).await? {
+                WorkerWire::Proxy(message) => w2p
+                    .send(message)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("proxy route closed"))?,
+                WorkerWire::Event(event) => log_worker_event(event),
+                WorkerWire::Hello { .. } => bail!("worker sent duplicate Hello"),
             }
         }
-        Result::<()>::Ok(())
-    });
-
-    loop {
-        match read_frame::<_, WorkerWire>(&mut reader).await {
-            Ok(WorkerWire::Proxy(message)) => {
-                if w2p.send(message).await.is_err() {
-                    writer_task.abort();
-                    let message = worker_disconnect_message(lane, generation, "proxy route closed");
-                    let _ = disconnect_tx.send(message.clone());
-                    bail!(message);
-                }
-            }
-            Ok(WorkerWire::Event(event)) => log_worker_event(event),
-            Ok(WorkerWire::Hello { .. }) => bail!("worker sent duplicate Hello"),
-            Err(e) => {
-                writer_task.abort();
-                let message = worker_disconnect_message(lane, generation, &e.to_string());
-                let _ = disconnect_tx.send(message.clone());
-                return Err(e).context(message);
-            }
-        }
-    }
+    };
+    let result: Result<()> = tokio::select! {
+        result = outbound => result,
+        result = inbound => result,
+    };
+    result.map_err(|error| {
+        let message = worker_disconnect_message(lane, generation, &error.to_string());
+        let _ = disconnect_tx.send(message.clone());
+        error.context(message)
+    })
 }
 
 fn log_worker_event(event: WorkerEvent) {
@@ -1398,6 +1409,68 @@ mod tests {
             exited.map(|(lane, status)| (lane, status.code())),
             Some((LaneId(4), Some(7)))
         );
+    }
+
+    async fn check_worker_failure(duplicate_hello: bool) {
+        let lane = LaneId(4);
+        let generation = WorkerGeneration(2);
+        let (mut worker, reader) = tokio::io::duplex(1024);
+        let (writer, output) = tokio::io::duplex(1024);
+        let (proxy_tx, proxy_rx) = mpsc::channel(1);
+        let (worker_tx, _worker_rx) = mpsc::channel(1);
+        let (command_tx, commands) = mpsc::channel(1);
+        let route = Arc::new(LaneIo {
+            worker_to_proxy: worker_tx,
+            proxy_to_worker: Mutex::new(Some(proxy_rx)),
+            commands: Mutex::new(Some(commands)),
+            command_tx,
+            generation,
+        });
+        let hello = WorkerWire::Hello { lane, generation };
+        write_frame(&mut worker, &hello).await.unwrap();
+        if duplicate_hello {
+            write_frame(&mut worker, &hello).await.unwrap();
+        } else {
+            // Keep the input open so only the output can fail.
+            drop(output);
+            route
+                .command_tx
+                .send(SupervisorCommand::Shutdown)
+                .await
+                .unwrap();
+        }
+        let routes = Arc::new(HashMap::from([(lane, route)]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            supervise_connection(reader, writer, routes, tx),
+        )
+        .await
+        .expect("control loop stalled")
+        .unwrap_err();
+        let report = rx.try_recv().unwrap();
+        assert_eq!(report, error.to_string());
+        assert!(report.starts_with("lane 4 generation 2:"));
+        if duplicate_hello {
+            assert!(report.contains("duplicate Hello"));
+        } else {
+            assert!(error.chain().any(|e| {
+                e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            }));
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(proxy_tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn duplicate_hello_stops_writer_and_reports_disconnect() {
+        check_worker_failure(true).await;
+    }
+
+    #[tokio::test]
+    async fn broken_writer_reports_disconnect_while_reader_is_idle() {
+        check_worker_failure(false).await;
     }
 
     #[test]
