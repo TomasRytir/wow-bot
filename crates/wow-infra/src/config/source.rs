@@ -7,7 +7,7 @@ use super::{
     runtime_data::RuntimeTuning,
 };
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::HashSet,
     env, fs,
@@ -57,16 +57,31 @@ fn default_enabled() -> bool {
     true
 }
 
+/// A known legacy tuning setting that does not affect runtime behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct IgnoredRuntimeTuning {
+    pub section: &'static str,
+    pub key: &'static str,
+}
+
 // Accept known settings from older TOML files. Keep strict validation for other keys.
-fn omit_legacy(table: &mut toml::Table, section: &str, keys: &[&str]) {
+fn omit_legacy(
+    table: &mut toml::Table,
+    section: &'static str,
+    keys: &[&'static str],
+    notice: &mut impl FnMut(IgnoredRuntimeTuning),
+) {
     for &key in keys {
         if table.remove(key).is_some() {
-            tracing::warn!(section, key, "ignoring unsupported runtime tuning setting");
+            notice(IgnoredRuntimeTuning { section, key });
         }
     }
 }
 
-fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
+fn parse_runtime_tuning(
+    mut value: toml::Value,
+    mut notice: impl FnMut(IgnoredRuntimeTuning),
+) -> Result<RuntimeTuning> {
     let root = value.as_table_mut().context("expected a tuning table")?;
     omit_legacy(
         root,
@@ -82,6 +97,7 @@ fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
             "observations",
             "dialogue",
         ],
+        &mut notice,
     );
     if let Some(group) = root.get_mut("group").and_then(toml::Value::as_table_mut) {
         omit_legacy(
@@ -95,6 +111,7 @@ fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
                 "ranged",
                 "support",
             ],
+            &mut notice,
         );
     }
     if let Some(movement) = root.get_mut("movement").and_then(toml::Value::as_table_mut) {
@@ -116,6 +133,7 @@ fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
                 "heartbeat_interval_ms",
                 "max_unmounted_run_speed_yards_per_second",
             ],
+            &mut notice,
         );
     }
     if let Some(maintenance) = root
@@ -139,6 +157,7 @@ fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
                 "auto_craft_enabled",
                 "auto_craft_spell_ids",
             ],
+            &mut notice,
         );
         if let Some(old) = maintenance.remove("bank_auto_deposit_enabled")
             && maintenance
@@ -231,7 +250,13 @@ fn resolve_from(parent: &Path, path: PathBuf) -> PathBuf {
     }
 }
 
-fn secure_input_file(path: &Path) -> Result<()> {
+#[derive(Clone, Copy)]
+enum InputAccess {
+    Restrict,
+    Inspect,
+}
+
+fn secure_input_file(path: &Path, access: InputAccess) -> Result<()> {
     crate::security::paths::reject_symlink_path(path).with_context(|| {
         format!(
             "credential file must not use a symbolic link: {}",
@@ -247,6 +272,9 @@ fn secure_input_file(path: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o077 != 0 {
+            if matches!(access, InputAccess::Inspect) {
+                bail!("credential file must already be restricted to owner access");
+            }
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
                 format!(
                     "restrict credential file {} to owner access",
@@ -255,11 +283,20 @@ fn secure_input_file(path: &Path) -> Result<()> {
             })?;
         }
     }
+    #[cfg(not(unix))]
+    if matches!(access, InputAccess::Inspect) {
+        bail!("cannot verify owner access for inspection on this platform");
+    }
     Ok(())
 }
 
-fn read_secure_toml<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
-    secure_input_file(path).with_context(|| format!("secure {label} {}", path.display()))?;
+fn read_secure_toml<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    access: InputAccess,
+) -> Result<T> {
+    secure_input_file(path, access)
+        .with_context(|| format!("secure {label} {}", path.display()))?;
     let source =
         fs::read_to_string(path).with_context(|| format!("read {label} {}", path.display()))?;
     toml::from_str(&source).with_context(|| format!("parse {label} {}", path.display()))
@@ -268,15 +305,40 @@ fn read_secure_toml<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> 
 /// Load the user-edited TOML config and roster, then build the supervisor's runtime config.
 /// The JSON `AppConfig` remains a private runtime representation only.
 pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
-    let path = path.as_ref();
-    let values: toml::Value = read_secure_toml(path, "TOML config")?;
+    load_toml_inner(path.as_ref(), InputAccess::Restrict, |notice| {
+        tracing::warn!(
+            section = notice.section,
+            key = notice.key,
+            "ignoring unsupported runtime tuning setting"
+        );
+    })
+}
+
+/// Inspect TOML without changing input file permissions. The returned config contains
+/// private fields. Diagnostic callers must expose only explicitly selected fields.
+pub fn load_toml_with_notices(
+    path: impl AsRef<Path>,
+) -> Result<(AppConfig, Vec<IgnoredRuntimeTuning>)> {
+    let mut notices = Vec::new();
+    let config = load_toml_inner(path.as_ref(), InputAccess::Inspect, |notice| {
+        notices.push(notice);
+    })?;
+    Ok((config, notices))
+}
+
+fn load_toml_inner(
+    path: &Path,
+    access: InputAccess,
+    notice: impl FnMut(IgnoredRuntimeTuning),
+) -> Result<AppConfig> {
+    let values: toml::Value = read_secure_toml(path, "TOML config", access)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
 
     let roster_path = string(&values, &["bots", "roster_file"])
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("bots.toml"));
     let roster_path = resolve_from(parent, roster_path);
-    let roster: BotRoster = read_secure_toml(&roster_path, "bot roster")?;
+    let roster: BotRoster = read_secure_toml(&roster_path, "bot roster", access)?;
     if roster.version.is_some_and(|version| version != 1) {
         bail!(
             "unsupported bot roster version in {}",
@@ -327,8 +389,8 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
         number(&values, &["proxy", "limits", "handshake_timeout_ms"])
             .unwrap_or(config.runtime.handshake_timeout_ms);
     if let Some(tuning) = values.get("runtime_tuning") {
-        config.runtime.runtime_tuning =
-            parse_runtime_tuning(tuning.clone()).context("parse runtime_tuning settings")?;
+        config.runtime.runtime_tuning = parse_runtime_tuning(tuning.clone(), notice)
+            .context("parse runtime_tuning settings")?;
     }
     let data_path = |key| {
         optional_data_path(&values, &["wow", key])
@@ -494,11 +556,12 @@ mod tests {
 
     #[test]
     fn legacy_tuning_keeps_supported_values() {
+        let mut notices = Vec::new();
         let tuning = parse_runtime_tuning(
             toml::from_str(
                 r#"
 [actions]
-spell_cast_timeout_seconds = 5
+spell_cast_timeout_seconds = "must-not-appear-in-notices"
 [movement]
 travel_speed_form_min_yards = 42.0
 heartbeat_interval_ms = 300
@@ -514,8 +577,18 @@ need_usable_upgrades = true
 "#,
             )
             .unwrap(),
+            |notice| notices.push(notice),
         )
         .unwrap();
+        assert_eq!(
+            serde_json::to_value(notices).unwrap(),
+            serde_json::json!([
+                {"section": "runtime_tuning", "key": "actions"},
+                {"section": "group", "key": "healer"},
+                {"section": "movement", "key": "heartbeat_interval_ms"},
+                {"section": "maintenance", "key": "mail_auto_collect_enabled"}
+            ])
+        );
         assert_eq!(tuning.movement.travel_speed_form_min_yards, 42);
         assert_eq!(tuning.maintenance.mount_min_travel_yards, 75);
         assert!(tuning.maintenance.auto_mount_enabled);
@@ -531,13 +604,13 @@ need_usable_upgrades = true
             "[movement]\ntravel_speed_form_min_yards = 2.5",
             "[maintenance]\nmount_min_travel_yards = 4294967296.0",
         ] {
-            assert!(parse_runtime_tuning(toml::from_str(input).unwrap()).is_err());
+            assert!(parse_runtime_tuning(toml::from_str(input).unwrap(), |_| {}).is_err());
         }
     }
 
     #[test]
     fn legacy_local_options_reject_present_malformed_values_and_resolve_valid_paths() {
-        let directory = synthetic_directory(&std::env::temp_dir(), "local-options");
+        let directory = synthetic_directory("local-options");
         let path = directory.join("config.toml");
         let result = (|| -> Result<()> {
             fs::write(
@@ -589,16 +662,20 @@ character = "Fixture"
 
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
-    fn synthetic_directory(parent: &Path, name: &str) -> PathBuf {
+    fn synthetic_directory(name: &str) -> PathBuf {
         let unique = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
-        let directory = parent.join(format!("wow-infra-{name}-{}-{unique}", std::process::id()));
+        // macOS exposes TMPDIR through the /var symlink.
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("wow-infra-{name}-{}-{unique}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         directory
     }
 
     #[test]
     fn legacy_toml_uses_shared_ports_and_runtime_tuning_defaults() {
-        let directory = synthetic_directory(Path::new("/private/tmp"), "runtime-tuning");
+        let directory = synthetic_directory("runtime-tuning");
         let config_path = directory.join("config.toml");
         let roster_path = directory.join("bots.toml");
         fs::write(
@@ -617,6 +694,7 @@ enabled = true
 [runtime_tuning.movement]
 travel_speed_form_min_yards = 30
 path_straightness = 0.75
+route_end_repair_max_distance_yards = 15
 
 [runtime_tuning.maintenance]
 auto_mount_enabled = true
@@ -649,7 +727,37 @@ character = "Test Character"
         )
         .unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&roster_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let error = load_toml_with_notices(&config_path).unwrap_err();
+            assert_eq!(
+                error.root_cause().to_string(),
+                "credential file must already be restricted to owner access"
+            );
+            assert_eq!(
+                fs::metadata(&roster_path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
         let config = load_toml(&config_path).unwrap();
+        #[cfg(unix)]
+        {
+            let (inspected, notices) = load_toml_with_notices(&config_path).unwrap();
+            assert_eq!(
+                notices,
+                [IgnoredRuntimeTuning {
+                    section: "movement",
+                    key: "route_end_repair_max_distance_yards",
+                }]
+            );
+            assert_eq!(
+                serde_json::to_value(inspected.runtime.runtime_tuning).unwrap(),
+                serde_json::to_value(&config.runtime.runtime_tuning).unwrap(),
+            );
+        }
         let defaults = AppConfig::default();
         assert_eq!(config.memory.database_url_env, "TEST_BOT_DB_URL");
         assert!(!config.memory.required);
