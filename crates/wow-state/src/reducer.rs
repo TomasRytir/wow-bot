@@ -20,6 +20,15 @@ fn advance_loot_generation(state: &mut AuthoritativeState, ownership: crate::Loo
     }
 }
 
+fn retire_giver_offers(
+    quests: &mut crate::quests::QuestState,
+    giver: wow_domain::EntityId,
+) -> bool {
+    let before = quests.offers.len();
+    quests.offers.retain(|_, offer| offer.giver != giver);
+    quests.offers.len() != before
+}
+
 fn record_quest_completion(state: &mut AuthoritativeState, quest: u32) {
     if !state.quests.completed.contains(&quest) {
         state.quests.completed.push(quest);
@@ -170,12 +179,12 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
             position,
             flags,
         } => {
+            if state.control.mover != mover || mover.is_none() {
+                state.control.abilities.clear();
+            }
             state.control.mover = mover;
             state.control.mover_position = position;
             state.control.movement_flags = flags;
-            if mover.is_none() {
-                state.control.abilities.clear();
-            }
             delta.changed.push("control".into());
         }
         ProtocolObservation::ControlledAbilities { mover, spells } => {
@@ -268,6 +277,21 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         ProtocolObservation::EntityRemoved { entity } => {
             state.entities.0.remove(&entity);
             state.active_casts.remove(&entity);
+            if state.control.mover == Some(entity) {
+                state.control = Default::default();
+                delta.changed.push("control".into());
+            }
+            let removed_giver_status = state.quests.giver_status.remove(&entity).is_some();
+            let removed_offers = retire_giver_offers(&mut state.quests, entity);
+            let turn_in_count = state.quests.turn_in.len();
+            state
+                .quests
+                .turn_in
+                .retain(|_, dialog| dialog.giver != entity);
+            if removed_giver_status || removed_offers || state.quests.turn_in.len() != turn_in_count
+            {
+                delta.changed.push("quests".into());
+            }
             if state.inventory.vendor == Some(entity) {
                 state.inventory.vendor = None;
                 state.inventory.vendor_inventory = None;
@@ -428,13 +452,15 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         ProtocolObservation::QuestGiverStatus { giver, status } => {
             state.quests.giver_status.insert(giver, status);
             if !crate::quests::quest_giver_has_available_quest(status) {
-                state.quests.offers.retain(|_, offer| offer.giver != giver);
+                retire_giver_offers(&mut state.quests, giver);
             }
             ensure_quest_giver(state, giver);
             mark_entity_changed(&mut delta, giver, &["quests", "entities"]);
         }
         ProtocolObservation::QuestGiverListReceived { giver, .. } => {
-            state.quests.offers.retain(|_, offer| offer.giver != giver);
+            if retire_giver_offers(&mut state.quests, giver) {
+                delta.changed.push("quests".into());
+            }
         }
         ProtocolObservation::QuestOffer { giver, quest, icon } => {
             if !state.quests.active.contains_key(&quest) && !state.quests.completed.contains(&quest)
@@ -494,6 +520,8 @@ pub fn reduce(state: &mut AuthoritativeState, observation: ProtocolObservation) 
         }
         ProtocolObservation::QuestCompleted { quest } => {
             state.quests.active.remove(&quest);
+            state.quests.offers.remove(&quest);
+            state.quests.turn_in.remove(&quest);
             record_quest_completion(state, quest);
             delta.changed.push("quests".into());
         }
@@ -696,6 +724,184 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use wow_domain::{EntityId, Vec3, WorldPosition};
+
+    #[test]
+    fn removing_giver_retires_only_its_quest_context() {
+        let mut state = AuthoritativeState::default();
+        let removed = EntityId(70);
+        let remaining = EntityId(71);
+        for (giver, quest) in [(removed, 40), (remaining, 41)] {
+            reduce(
+                &mut state,
+                ProtocolObservation::QuestGiverStatus { giver, status: 8 },
+            );
+            reduce(
+                &mut state,
+                ProtocolObservation::QuestOffer {
+                    giver,
+                    quest,
+                    icon: 0,
+                },
+            );
+            reduce(
+                &mut state,
+                ProtocolObservation::QuestTurnInDialog {
+                    quest: quest + 10,
+                    dialog: QuestTurnInDialog {
+                        giver,
+                        stage: QuestTurnInStage::RequestItems { can_complete: true },
+                    },
+                },
+            );
+        }
+        reduce(&mut state, ProtocolObservation::QuestAccepted { quest: 50 });
+        let delta = reduce(
+            &mut state,
+            ProtocolObservation::EntityRemoved { entity: removed },
+        );
+        assert!(delta.changed.iter().any(|section| section == "quests"));
+        assert!(!state.quests.giver_status.contains_key(&removed));
+        assert!(!state.quests.offers.contains_key(&40));
+        assert!(!state.quests.turn_in.contains_key(&50));
+        assert!(state.quests.active.contains_key(&50));
+        assert!(state.quests.giver_status.contains_key(&remaining));
+        assert!(state.quests.offers.contains_key(&41));
+        assert!(state.quests.turn_in.contains_key(&51));
+        reduce(
+            &mut state,
+            ProtocolObservation::EntityUpsert {
+                entity: EntityState {
+                    id: removed,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(!state.quests.offers.contains_key(&40));
+        reduce(
+            &mut state,
+            ProtocolObservation::QuestOffer {
+                giver: removed,
+                quest: 40,
+                icon: 0,
+            },
+        );
+        assert_eq!(state.quests.offers[&40].giver, removed);
+    }
+
+    #[test]
+    fn empty_authoritative_quest_list_reports_offer_removal() {
+        let mut state = AuthoritativeState::default();
+        let giver = EntityId(70);
+        reduce(
+            &mut state,
+            ProtocolObservation::QuestOffer {
+                giver,
+                quest: 40,
+                icon: 0,
+            },
+        );
+        let delta = reduce(
+            &mut state,
+            ProtocolObservation::QuestGiverListReceived {
+                giver,
+                offer_count: 0,
+            },
+        );
+        assert!(state.quests.offers.is_empty());
+        assert!(delta.changed.iter().any(|section| section == "quests"));
+    }
+
+    #[test]
+    fn terminal_quest_observations_retire_interaction_context() {
+        let mut state = AuthoritativeState::default();
+        let giver = EntityId(70);
+        reduce(
+            &mut state,
+            ProtocolObservation::QuestOffer {
+                giver,
+                quest: 40,
+                icon: 0,
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::QuestTurnInDialog {
+                quest: 40,
+                dialog: QuestTurnInDialog {
+                    giver,
+                    stage: QuestTurnInStage::RequestItems { can_complete: true },
+                },
+            },
+        );
+        for _ in 0..2 {
+            reduce(
+                &mut state,
+                ProtocolObservation::QuestCompleted { quest: 40 },
+            );
+        }
+        assert_eq!(state.quests.completed, [40]);
+        assert!(!state.quests.offers.contains_key(&40));
+        assert!(!state.quests.turn_in.contains_key(&40));
+
+        reduce(&mut state, ProtocolObservation::QuestAccepted { quest: 41 });
+        reduce(&mut state, ProtocolObservation::QuestRemoved { quest: 41 });
+        assert!(!state.quests.active.contains_key(&41));
+        assert_eq!(state.quests.completed, [40]);
+    }
+
+    #[test]
+    fn controlled_mover_handoff_and_removal_retire_old_capabilities() {
+        let mut state = AuthoritativeState::default();
+        let a = EntityId(70);
+        let b = EntityId(71);
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledMover {
+                mover: Some(a),
+                position: None,
+                flags: 1,
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledAbilities {
+                mover: a,
+                spells: vec![17],
+            },
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledMover {
+                mover: Some(b),
+                position: None,
+                flags: 2,
+            },
+        );
+        assert!(state.control.abilities.is_empty());
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledAbilities {
+                mover: a,
+                spells: vec![17],
+            },
+        );
+        assert!(state.control.abilities.is_empty());
+        reduce(
+            &mut state,
+            ProtocolObservation::ControlledAbilities {
+                mover: b,
+                spells: vec![18],
+            },
+        );
+        assert!(state.control.abilities.contains(&18));
+        reduce(&mut state, ProtocolObservation::EntityRemoved { entity: a });
+        assert_eq!(state.control.mover, Some(b));
+        let delta = reduce(&mut state, ProtocolObservation::EntityRemoved { entity: b });
+        assert!(delta.changed.iter().any(|section| section == "control"));
+        assert_eq!(state.control.mover, None);
+        assert_eq!(state.control.movement_flags, 0);
+        assert!(state.control.abilities.is_empty());
+    }
 
     fn battleground_queue(
         queue_slot: u32,
@@ -1201,6 +1407,49 @@ mod tests {
         );
         assert_eq!(state.transport.attached, Some(false));
         assert_eq!(state.transport.transport, None);
+    }
+
+    #[test]
+    fn inventory_instance_lookup_requires_fresh_world_evidence() {
+        let mut state = AuthoritativeState::default();
+        let item = InventoryItemInstance {
+            item: 99,
+            guid: EntityId(100),
+            backpack_slot: 24,
+            count: 1,
+        };
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryInstances {
+                items: vec![item.clone()],
+            },
+        );
+        assert_eq!(state.inventory.usable_instance(99), Some(&item));
+        reduce(
+            &mut state,
+            ProtocolObservation::WorldChanged {
+                character_guid: 7,
+                position: WorldPosition {
+                    map: 1,
+                    point: Vec3::new(0.0, 0.0, 0.0),
+                    orientation: 0.0,
+                },
+            },
+        );
+        assert_eq!(state.inventory.instances.get(&item.guid), Some(&item));
+        assert_eq!(state.inventory.usable_instance(99), None);
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryCount { item: 99, count: 2 },
+        );
+        assert_eq!(state.inventory.usable_instance(99), None);
+        reduce(
+            &mut state,
+            ProtocolObservation::InventoryInstances {
+                items: vec![item.clone()],
+            },
+        );
+        assert_eq!(state.inventory.usable_instance(99), Some(&item));
     }
 
     #[test]

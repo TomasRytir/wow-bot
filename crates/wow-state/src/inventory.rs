@@ -185,7 +185,11 @@ impl InventoryState {
         self.count(item) >= count
     }
 
+    /// Select an instance only from the current authoritative backpack snapshot.
     pub fn usable_instance(&self, item: u32) -> Option<&InventoryItemInstance> {
+        if !self.instances_authoritative {
+            return None;
+        }
         self.instances
             .values()
             .filter(|instance| instance.item == item && instance.count > 0)
