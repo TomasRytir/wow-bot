@@ -135,44 +135,10 @@ fn nearby_class_trainer(snapshot: &Snapshot) -> Option<EntityId> {
     .map(|(trainer, _)| trainer)
 }
 
-fn nearby_profession_trainer(snapshot: &Snapshot) -> Option<EntityId> {
-    nearby_profession_trainers(snapshot).into_iter().next()
-}
-
-fn nearby_profession_trainers(snapshot: &Snapshot) -> Vec<EntityId> {
-    let mut trainers = snapshot
-        .state
-        .entities
-        .0
-        .values()
-        .filter(|entity| {
-            let id = entity.id;
-            wow_policy::gathering::professions::is_nearby_profession_trainer(snapshot, id)
-        })
-        .map(|entity| entity.id)
-        .collect::<Vec<_>>();
-    let position = snapshot
-        .state
-        .control
-        .active_position(snapshot.state.position.player);
-    trainers.sort_by(|left, right| {
-        let distance = |id: &EntityId| {
-            position
-                .and_then(|player| {
-                    snapshot
-                        .state
-                        .entities
-                        .0
-                        .get(id)?
-                        .position
-                        .map(|target| (player, target))
-                })
-                .map(|(player, target)| player.point.distance(target.point))
-                .unwrap_or(f32::INFINITY)
-        };
-        distance(left).total_cmp(&distance(right))
-    });
-    trainers
+fn has_nearby_profession_trainer(snapshot: &Snapshot) -> bool {
+    snapshot.state.entities.0.values().any(|entity| {
+        wow_policy::gathering::professions::is_nearby_profession_trainer(snapshot, entity.id)
+    })
 }
 
 fn remembered_class_trainer_destination(
@@ -1741,7 +1707,7 @@ impl LaneEngine {
             .as_ref()
             .is_some_and(|movement| movement.purpose == MovementPurpose::ProfessionTrainer)
             && (!self.profession_trainer_travel_allowed(&snapshot)
-                || nearby_profession_trainer(&snapshot).is_some())
+                || has_nearby_profession_trainer(&snapshot))
         {
             self.stop_active_movement_for_handoff(
                 "profession trainer detour is no longer safe or needed",
@@ -3103,7 +3069,7 @@ impl LaneEngine {
 
     fn tick_profession_trainer_travel(&mut self, snapshot: &Snapshot) -> Option<bool> {
         if !self.profession_trainer_travel_allowed(snapshot)
-            || nearby_profession_trainer(snapshot).is_some()
+            || has_nearby_profession_trainer(snapshot)
             || snapshot.state.control.mover.is_some()
             || snapshot.state.position.moving
             || self
