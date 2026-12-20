@@ -7,6 +7,7 @@ import unittest
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 from dbc import read_wdbc
+from generate_spell_ranges import generate as generate_spell_ranges
 
 
 def make_wdbc(rows, fields, *, record_size=None, strings=b""):
@@ -73,6 +74,14 @@ class WdbcReaderTests(unittest.TestCase):
                 require_exact_record_size=True,
             )
 
+    def test_truncated_records_use_requested_error_type(self):
+        with self.assertRaisesRegex(RuntimeError, "truncated records"):
+            self.read_bytes(make_wdbc([(1,)], 1)[:-1], error_type=RuntimeError)
+
+    def test_rejects_nonempty_table_with_zero_width_records(self):
+        with self.assertRaisesRegex(ValueError, "unsupported record layout"):
+            self.read_bytes(make_wdbc([()], 0))
+
     def test_custom_record_minimum_and_field_extent_policy(self):
         content = make_wdbc([(1, 2, 3)], 3, record_size=44)
 
@@ -83,6 +92,18 @@ class WdbcReaderTests(unittest.TestCase):
             validate_field_extent=False,
         )
         self.assertEqual(dbc.integer_rows(), [(1, 2, 3)])
+
+
+class SpellRangeTests(unittest.TestCase):
+    def test_requires_all_three_aura_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "SpellRange.dbc").write_bytes(make_wdbc([(0,) * 6], 6))
+            (root / "Spell.dbc").write_bytes(make_wdbc([(1,) * 97], 97))
+            with self.assertRaisesRegex(RuntimeError, "layouts"):
+                generate_spell_ranges(root)
+            (root / "Spell.dbc").write_bytes(make_wdbc([(1,) * 98], 98))
+            generate_spell_ranges(root)
 
 
 if __name__ == "__main__":

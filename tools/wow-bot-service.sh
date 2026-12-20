@@ -98,7 +98,7 @@ status_service() {
   pid="$(print "$details" | awk '/^[[:space:]]*pid = / {print $3; exit}')"
   if [[ -z "$pid" ]]; then
     print -u2 "wow-bot service is loaded but not running."
-    print "$details" | rg 'state =|last exit code =|last terminating signal =' | head -n 4 >&2
+    print "$details" | awk '/state =|last exit code =|last terminating signal =/ && ++n <= 4' >&2
     print -u2 "console log: $CONSOLE_LOG"
     [[ ! -f "$CONSOLE_LOG" ]] || tail -n 30 "$CONSOLE_LOG" >&2
     return 1

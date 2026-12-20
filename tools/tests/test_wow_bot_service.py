@@ -55,6 +55,10 @@ set -eu
 case "$1" in
   print)
     if [ -f "$FAKE_LAUNCHCTL_STATE" ]; then
+      if grep -q inactive "$FAKE_LAUNCHCTL_STATE"; then
+        echo "service inactive"
+        exit 0
+      fi
       printf 'pid = 4242\\n'
       exit 0
     fi
@@ -91,17 +95,24 @@ esac
             check=False,
         )
 
+    def test_inactive_service_without_exit_details_reports_console_path(self):
+        self.state_file.write_text("inactive")
+        result = self.run_service("status")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("loaded but not running", result.stderr)
+        self.assertIn("console log:", result.stderr)
+
     def test_start_writes_expected_plist_and_is_idempotent(self):
         started = self.run_service("start")
         self.assertEqual(started.returncode, 0, started.stderr)
         self.assertIn("Started wow-bot as a background service.", started.stdout)
         self.assertEqual(self.cargo_log.read_text().splitlines(), ["build -p wow-bot-supervisor -p wow-bot-worker"])
 
-        plist_path = self.root / "wow-bot-data/service/com.wowbot.supervisor.plist"
+        service_dir = self.root / "tmp" / "service"
+        plist_path = service_dir / "com.wowbot.supervisor.plist"
         with plist_path.open("rb") as source:
             job = plistlib.load(source)
         service_bin = self.root / "tmp" / f"bin-{os.getuid()}"
-        service_dir = self.root / "tmp" / "service"
         self.assertEqual(job["Label"], "com.wowbot.supervisor")
         self.assertEqual(job["WorkingDirectory"], str(self.root))
         self.assertEqual(
@@ -119,7 +130,7 @@ esac
 
         repeated = self.run_service("start")
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
-        self.assertIn("wow-bot service is already loaded.", repeated.stdout)
+        self.assertIn("wow-bot service is already running.", repeated.stdout)
         self.assertEqual(len(self.cargo_log.read_text().splitlines()), 1)
 
     def test_stop_unloads_service_and_stopped_status_fails(self):

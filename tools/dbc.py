@@ -42,12 +42,17 @@ def read_wdbc(
         record_size != fields * 4 if require_exact_record_size else record_size < fields * 4
     )
     required_bytes = fields * 4 if minimum_record_bytes is None else minimum_record_bytes
-    if fields < minimum_fields or invalid_record_size or record_size < required_bytes:
+    if (
+        (count and record_size == 0)
+        or fields < minimum_fields
+        or invalid_record_size
+        or record_size < required_bytes
+    ):
         raise error_type(f"{path} has an unsupported record layout")
     records_end = 20 + count * record_size
     file_end = records_end + string_size
     if records_end > len(data):
-        raise ValueError(f"{path} has truncated records")
+        raise error_type(f"{path} has truncated records")
     if string_block_policy not in {"exact", "within", "ignore"}:
         raise ValueError(f"unsupported WDBC string block policy: {string_block_policy}")
     if string_block_policy == "exact" and file_end != len(data):
