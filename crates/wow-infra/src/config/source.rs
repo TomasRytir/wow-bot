@@ -140,13 +140,12 @@ fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
                 "auto_craft_spell_ids",
             ],
         );
-        if let Some(old) = maintenance.remove("bank_auto_deposit_enabled") {
-            if maintenance
+        if let Some(old) = maintenance.remove("bank_auto_deposit_enabled")
+            && maintenance
                 .insert("auto_bank_deposit_enabled".into(), old)
                 .is_some()
-            {
-                bail!("duplicate bank deposit setting");
-            }
+        {
+            bail!("duplicate bank deposit setting");
         }
     }
     // Older files store whole-yard distances as floating-point numbers.
@@ -154,13 +153,13 @@ fn parse_runtime_tuning(mut value: toml::Value) -> Result<RuntimeTuning> {
         ("movement", "travel_speed_form_min_yards"),
         ("maintenance", "mount_min_travel_yards"),
     ] {
-        if let Some(v) = root.get_mut(section).and_then(|s| s.get_mut(key)) {
-            if let Some(n) = v.as_float() {
-                if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
-                    bail!("expected whole yards for {section}.{key}");
-                }
-                *v = toml::Value::Integer(n as i64);
+        if let Some(v) = root.get_mut(section).and_then(|s| s.get_mut(key))
+            && let Some(n) = v.as_float()
+        {
+            if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
+                bail!("expected whole yards for {section}.{key}");
             }
+            *v = toml::Value::Integer(n as i64);
         }
     }
     Ok(value.try_into()?)
@@ -272,8 +271,10 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
         .unwrap_or_else(|| PathBuf::from("data"));
     let data_dir = resolve_from(parent, data_dir);
 
-    let mut config = AppConfig::default();
-    config.setup_complete = true;
+    let mut config = AppConfig {
+        setup_complete: true,
+        ..AppConfig::default()
+    };
     if let Some(database_url_env) = string(&values, &["memory", "database_url_env"]) {
         config.memory.database_url_env = database_url_env;
     }
@@ -299,19 +300,14 @@ pub fn load_toml(path: impl AsRef<Path>) -> Result<AppConfig> {
         config.runtime.runtime_tuning =
             parse_runtime_tuning(tuning.clone()).context("parse runtime_tuning settings")?;
     }
-    config.runtime.runtime_data.root = data_dir;
-    config.runtime.runtime_data.dbc = string(&values, &["wow", "dbc_dir"])
-        .map(PathBuf::from)
-        .map(|path| resolve_from(parent, path));
-    config.runtime.runtime_data.maps = string(&values, &["wow", "maps_dir"])
-        .map(PathBuf::from)
-        .map(|path| resolve_from(parent, path));
-    config.runtime.runtime_data.vmaps = string(&values, &["wow", "vmaps_dir"])
-        .map(PathBuf::from)
-        .map(|path| resolve_from(parent, path));
-    config.runtime.runtime_data.mmaps = string(&values, &["wow", "mmaps_dir"])
-        .map(PathBuf::from)
-        .map(|path| resolve_from(parent, path));
+    let data_path =
+        |key| string(&values, &["wow", key]).map(|path| resolve_from(parent, PathBuf::from(path)));
+    let data = &mut config.runtime.runtime_data;
+    data.root = data_dir;
+    data.dbc = data_path("dbc_dir");
+    data.maps = data_path("maps_dir");
+    data.vmaps = data_path("vmaps_dir");
+    data.mmaps = data_path("mmaps_dir");
 
     config.upstream = UpstreamConfig {
         auth_host,

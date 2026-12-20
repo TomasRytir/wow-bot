@@ -19,13 +19,13 @@ pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
-        if let Ok(md) = fs::symlink_metadata(&current) {
-            if md.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("protected path traverses symlink: {}", current.display()),
-                ));
-            }
+        if let Ok(md) = fs::symlink_metadata(&current)
+            && md.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("protected path traverses symlink: {}", current.display()),
+            ));
         }
     }
     Ok(())

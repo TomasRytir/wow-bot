@@ -49,7 +49,7 @@ pub struct RuntimeConfig {
 }
 
 /// Settings that tune autonomous movement and maintenance behavior.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeTuning {
     pub movement: MovementTuning,
@@ -114,16 +114,6 @@ impl GroupTuning {
     pub fn threat_delay_ms(&self) -> u64 {
         self.threat_delay_ms
             .clamp(Self::MIN_THREAT_DELAY_MS, Self::MAX_THREAT_DELAY_MS)
-    }
-}
-
-impl Default for RuntimeTuning {
-    fn default() -> Self {
-        Self {
-            movement: MovementTuning::default(),
-            maintenance: MaintenanceTuning::default(),
-            group: GroupTuning::default(),
-        }
     }
 }
 

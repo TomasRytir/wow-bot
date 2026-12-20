@@ -107,10 +107,10 @@ fn collect_map_ids(path: &Path, ids: &mut BTreeSet<u32>) -> io::Result<()> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 3 {
-            if let Ok(id) = digits[..3].parse::<u32>() {
-                ids.insert(id);
-            }
+        if digits.len() >= 3
+            && let Ok(id) = digits[..3].parse::<u32>()
+        {
+            ids.insert(id);
         }
     }
     Ok(())

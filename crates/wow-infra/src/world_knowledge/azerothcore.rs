@@ -630,7 +630,7 @@ fn ordered_points(points: impl IntoIterator<Item = Vec3>, from: Vec3) -> Vec<Vec
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut distinct = Vec::new();
     for (_, point) in points {
-        if !distinct.iter().any(|other: &Vec3| *other == point) {
+        if !distinct.contains(&point) {
             distinct.push(point);
         }
     }

@@ -112,7 +112,7 @@ pub struct ProxyConfig {
     pub warden_client_image: Option<std::path::PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     #[serde(default)]
@@ -178,62 +178,6 @@ impl ProxyConfig {
         self.auth_bind = listener_bind(host, DEFAULT_PROXY_AUTH_PORT);
         self.world_bind = listener_bind(host, DEFAULT_PROXY_WORLD_PORT);
         self.transparent_world_bind = listener_bind(host, DEFAULT_TRANSPARENT_WORLD_PORT);
-    }
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            setup_complete: false,
-            runtime: super::runtime_data::RuntimeConfig::default(),
-            upstream: UpstreamConfig::default(),
-            proxy: ProxyConfig::default(),
-            accounts: Vec::new(),
-            memory: MemoryConfig::default(),
-            debug: DebugConfig::default(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn example_config_matches_serialized_defaults() {
-        let expected = serde_json::to_string_pretty(&AppConfig::default())
-            .expect("default config should serialize")
-            + "\n";
-
-        assert_eq!(include_str!("../../../../config.example.json"), expected);
-    }
-
-    #[test]
-    fn proxy_listener_bind_host_keeps_shared_ports() {
-        let mut proxy = ProxyConfig::default();
-
-        proxy.set_listener_bind_host(DEFAULT_LOOPBACK_HOST);
-
-        assert_eq!(
-            proxy.auth_bind,
-            format!("{DEFAULT_LOOPBACK_HOST}:{DEFAULT_PROXY_AUTH_PORT}")
-        );
-        assert_eq!(
-            proxy.world_bind,
-            format!("{DEFAULT_LOOPBACK_HOST}:{DEFAULT_PROXY_WORLD_PORT}")
-        );
-        assert_eq!(
-            proxy.transparent_world_bind,
-            format!("{DEFAULT_LOOPBACK_HOST}:{DEFAULT_TRANSPARENT_WORLD_PORT}")
-        );
-
-        proxy.set_listener_bind_host(DEFAULT_PROXY_BIND_HOST);
-        assert_eq!(proxy.auth_bind, default_proxy_auth_bind());
-        assert_eq!(proxy.world_bind, default_proxy_world_bind());
-        assert_eq!(
-            proxy.transparent_world_bind,
-            default_transparent_world_bind()
-        );
     }
 }
 
@@ -332,5 +276,47 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_matches_serialized_defaults() {
+        let expected = serde_json::to_string_pretty(&AppConfig::default())
+            .expect("default config should serialize")
+            + "\n";
+
+        assert_eq!(include_str!("../../../../config.example.json"), expected);
+    }
+
+    #[test]
+    fn proxy_listener_bind_host_keeps_shared_ports() {
+        let mut proxy = ProxyConfig::default();
+
+        proxy.set_listener_bind_host(DEFAULT_LOOPBACK_HOST);
+
+        assert_eq!(
+            proxy.auth_bind,
+            format!("{DEFAULT_LOOPBACK_HOST}:{DEFAULT_PROXY_AUTH_PORT}")
+        );
+        assert_eq!(
+            proxy.world_bind,
+            format!("{DEFAULT_LOOPBACK_HOST}:{DEFAULT_PROXY_WORLD_PORT}")
+        );
+        assert_eq!(
+            proxy.transparent_world_bind,
+            format!("{DEFAULT_LOOPBACK_HOST}:{DEFAULT_TRANSPARENT_WORLD_PORT}")
+        );
+
+        proxy.set_listener_bind_host(DEFAULT_PROXY_BIND_HOST);
+        assert_eq!(proxy.auth_bind, default_proxy_auth_bind());
+        assert_eq!(proxy.world_bind, default_proxy_world_bind());
+        assert_eq!(
+            proxy.transparent_world_bind,
+            default_transparent_world_bind()
+        );
     }
 }

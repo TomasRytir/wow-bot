@@ -78,24 +78,16 @@ fn default_repo_data_root() -> Result<PathBuf, String> {
 }
 
 fn discover_workspace_root() -> Option<PathBuf> {
-    if let Ok(current) = env::current_dir() {
-        if let Some(root) = find_workspace_root(&current) {
-            return Some(root);
-        }
-    }
-
-    if let Ok(exe) = env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if let Some(root) = find_workspace_root(parent) {
-                return Some(root);
-            }
-        }
-    }
-
-    // This is useful for normal workspace builds. It is only a fallback because
-    // the repository may be moved after compilation.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    find_workspace_root(&manifest_dir)
+    env::current_dir()
+        .ok()
+        .as_deref()
+        .and_then(find_workspace_root)
+        .or_else(|| {
+            let exe = env::current_exe().ok()?;
+            find_workspace_root(exe.parent()?)
+        })
+        // The repository may have moved since compilation.
+        .or_else(|| find_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR"))))
 }
 
 /// Find the nearest ancestor that has the expected wow-bot workspace markers.
@@ -113,10 +105,23 @@ fn is_wow_bot_workspace(manifest: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(manifest) else {
         return false;
     };
-    text.contains("[workspace]")
-        && text.contains("apps/wow-supervisor")
-        && text.contains("apps/wow-worker")
-        && text.contains("crates/wow-infra")
+    let Ok(document) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    let Some(members) = document
+        .get("workspace")
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(toml::Value::as_array)
+    else {
+        return false;
+    };
+    ["apps/wow-supervisor", "apps/wow-worker", "crates/wow-infra"]
+        .iter()
+        .all(|expected| {
+            members
+                .iter()
+                .any(|member| member.as_str() == Some(*expected))
+        })
 }
 
 #[cfg(test)]
@@ -137,6 +142,15 @@ mod tests {
         );
         assert_eq!(paths.cache, PathBuf::from("/repo/wow-bot-data/cache"));
         assert_eq!(paths.state, PathBuf::from("/repo/wow-bot-data/state"));
+    }
+
+    #[test]
+    fn workspace_manifest_detection_matches_current_checkout() {
+        let start = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            find_workspace_root(start).as_deref(),
+            start.ancestors().nth(2)
+        );
     }
 
     #[test]
@@ -170,7 +184,17 @@ mod tests {
             "[workspace]\nmembers = [\"apps/wow-supervisor\", \"crates/wow-infra\"]\n",
         )
         .expect("write manifest");
+        let manifest = root.join(WORKSPACE_MANIFEST);
         assert_eq!(find_workspace_root(&root), None);
+        std::fs::write(
+            &manifest,
+            r#"[workspace]
+members = ["apps/wow-supervisor", "apps/wow-worker-extra", "crates/wow-infra"]
+# apps/wow-worker
+"#,
+        )
+        .expect("write misleading manifest");
+        assert!(!is_wow_bot_workspace(&manifest));
         let _ = std::fs::remove_dir_all(root);
     }
 }

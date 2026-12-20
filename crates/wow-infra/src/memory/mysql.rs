@@ -27,7 +27,7 @@ pub async fn clear_bot_memory(database_url_env: &str, bot_id: &str) -> Result<()
     }
     let database_url = env::var(database_url_env).ok();
     let database_url = configured_database_url(database_url_env, database_url.as_deref())?;
-    let options = MySqlConnectOptions::from_str(&database_url)
+    let options = MySqlConnectOptions::from_str(database_url)
         .map_err(|_| "persistent memory database URL is invalid".to_owned())?;
     validate_connection_security(&options)?;
     let pool = MySqlPoolOptions::new()
