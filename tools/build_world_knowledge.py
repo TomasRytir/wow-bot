@@ -141,7 +141,7 @@ def lock_rows_from_dbc(path: Path):
         string_block_policy="within",
         error_type=RuntimeError,
     )
-    for values in dbc.integer_rows(33):
+    for values in dbc.iter_integer_rows(33):
         yield values[:25]
 
 
@@ -168,7 +168,7 @@ def dbc_records(path: Path):
         string_block_policy="within",
         require_exact_record_size=True,
         error_type=RuntimeError,
-    ).integer_rows()
+    ).iter_integer_rows()
 
 
 def find_dbc(args, name: str) -> Path | None:

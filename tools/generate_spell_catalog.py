@@ -86,7 +86,7 @@ def dbc_string(strings: bytes, offset: int) -> str:
 
 
 def indexed_rows(path: Path) -> dict[int, tuple[int, ...]]:
-    rows = read_wdbc(path).integer_rows()
+    rows = read_wdbc(path).iter_integer_rows()
     return {row[0]: row for row in rows if row and row[0]}
 
 
@@ -131,7 +131,7 @@ def generate(dbc_dir: Path) -> dict:
     spell_file = read_wdbc(paths["Spell.dbc"])
     spell_rows, spell_strings = spell_file.integer_rows(), spell_file.strings
     spell_bytes = spell_file.source
-    if len(spell_rows[0]) != SPELL_FIELDS:
+    if not spell_rows or spell_file.field_count != SPELL_FIELDS:
         raise ValueError(f"Spell.dbc must have {SPELL_FIELDS} fields")
     ranges = indexed_rows(paths["SpellRange.dbc"])
     cast_times = indexed_rows(paths["SpellCastTimes.dbc"])

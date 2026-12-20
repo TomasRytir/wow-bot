@@ -1,7 +1,9 @@
 """Shared low-level reader for WotLK WDBC files."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 import struct
 
@@ -10,18 +12,33 @@ import struct
 class WdbcFile:
     field_count: int
     record_size: int
-    records: tuple[bytes, ...]
+    record_count: int
     strings: bytes
     source: bytes
 
+    @cached_property
+    def records(self) -> tuple[bytes, ...]:
+        """Only copy raw records for callers that need individual byte strings."""
+        return tuple(bytes(record) for record in self.iter_records())
+
+    def iter_records(self) -> Iterator[memoryview]:
+        source = memoryview(self.source)
+        for index in range(self.record_count):
+            offset = 20 + index * self.record_size
+            yield source[offset : offset + self.record_size]
+
     def integer_rows(self, field_count: int | None = None) -> list[tuple[int, ...]]:
+        return list(self.iter_integer_rows(field_count))
+
+    def iter_integer_rows(self, field_count: int | None = None) -> Iterator[tuple[int, ...]]:
         fields = self.field_count if field_count is None else field_count
         if fields < 0 or fields > self.field_count or fields * 4 > self.record_size:
             raise ValueError("requested WDBC fields exceed the record layout")
-        return [
-            struct.unpack_from("<" + "I" * fields, record)
-            for record in self.records
-        ]
+        if not self.record_count:
+            return iter(())
+        padding = self.record_size - fields * 4
+        end = 20 + self.record_count * self.record_size
+        return struct.iter_unpack(f"<{fields}I{padding}x", memoryview(self.source)[20:end])
 
 
 def read_wdbc(
@@ -59,9 +76,5 @@ def read_wdbc(
         raise error_type(f"{path} is truncated or has trailing data")
     if string_block_policy == "within" and file_end > len(data):
         raise error_type(f"{path} is truncated")
-    records = tuple(
-        data[20 + index * record_size : 20 + (index + 1) * record_size]
-        for index in range(count)
-    )
     strings = data[records_end:file_end] if string_block_policy != "ignore" else data[records_end:]
-    return WdbcFile(fields, record_size, records, strings, data)
+    return WdbcFile(fields, record_size, count, strings, data)

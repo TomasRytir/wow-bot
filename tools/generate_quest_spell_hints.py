@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import struct
 from collections import defaultdict
 from pathlib import Path
 from dbc import read_wdbc
@@ -51,9 +52,10 @@ def spell_names_from_dbc(dbc_path: Path, schema_path: Path) -> dict[str, tuple[s
 
     names: dict[str, set[int]] = defaultdict(set)
     display_names: dict[str, str] = {}
-    for record in dbc.integer_rows():
-        spell_id = record[0]
-        string_offset = record[name_index]
+    name_offset = name_index * 4
+    for record in dbc.iter_records():
+        spell_id = struct.unpack_from("<I", record)[0]
+        string_offset = struct.unpack_from("<I", record, name_offset)[0]
         if not spell_id or string_offset >= len(strings):
             continue
         end = strings.find(b"\0", string_offset)

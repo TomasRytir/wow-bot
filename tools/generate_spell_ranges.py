@@ -26,8 +26,8 @@ def generate(dbc_dir: Path) -> dict:
 
     spell_file = read_wdbc(spell_path, error_type=RuntimeError)
     range_file = read_wdbc(range_path, error_type=RuntimeError)
-    spell_fields, spell_records = spell_file.field_count, spell_file.records
-    range_fields, range_records = range_file.field_count, range_file.records
+    spell_fields, spell_records = spell_file.field_count, spell_file.iter_records()
+    range_fields, range_records = range_file.field_count, range_file.iter_records()
     if spell_fields < SPELL_EFFECT_APPLY_AURA_FIELD + 3 or range_fields < 6:
         raise RuntimeError("DBC files do not match the expected 3.3.5a layouts")
 

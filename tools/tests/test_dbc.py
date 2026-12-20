@@ -40,6 +40,23 @@ class WdbcReaderTests(unittest.TestCase):
         self.assertEqual(dbc.records[0], struct.pack("<2I", 3, 7))
         self.assertEqual(dbc.strings, b"name\0")
 
+    def test_streams_padded_rows_without_copying_the_table(self):
+        dbc = self.read_bytes(make_wdbc([(1, 2), (3, 4)], 2, record_size=12, strings=b"xyz"))
+        self.assertEqual(list(dbc.iter_integer_rows(1)), [(1,), (3,)])
+        self.assertEqual(list(dbc.iter_integer_rows()), [(1, 2), (3, 4)])
+        self.assertEqual(list(dbc.iter_integer_rows(0)), [(), ()])
+        with self.assertRaises(ValueError):
+            dbc.iter_integer_rows(3)
+        views = list(dbc.iter_records())
+        self.assertTrue(all(view.obj is dbc.source for view in views))
+        self.assertNotIn("records", vars(dbc))
+        self.assertEqual(tuple(map(bytes, views)), dbc.records)
+
+    def test_empty_table_has_no_rows_or_records(self):
+        dbc = self.read_bytes(make_wdbc([], 0))
+        self.assertEqual(dbc.integer_rows(), [])
+        self.assertEqual(dbc.records, ())
+
     def test_strict_and_within_string_block_policies(self):
         content = make_wdbc([(1,)], 1, strings=b"x\0") + b"tail"
 

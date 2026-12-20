@@ -40,7 +40,7 @@ def main() -> None:
         record[0]: record[22]
         for record in read_wdbc(
             tab_path, minimum_fields=23, string_block_policy="ignore"
-        ).integer_rows()
+        ).iter_integer_rows()
     }
     if any(tab_pages.get(tab_id) != tree for tab_id, (_, tree) in TAB_TREES.items()):
         raise ValueError("TalentTab.dbc tree pages do not match the reviewed 3.3.5a map")
@@ -48,7 +48,7 @@ def main() -> None:
     counts = {(class_id, tree): 0 for class_id, tree in TAB_TREES.values()}
     for record in read_wdbc(
         talent_path, minimum_fields=23, string_block_policy="ignore"
-    ).integer_rows():
+    ).iter_integer_rows():
         talent_id, tab_id = record[:2]
         if tab_id not in tab_pages or tab_id not in TAB_TREES:
             continue

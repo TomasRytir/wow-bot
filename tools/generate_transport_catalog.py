@@ -81,7 +81,7 @@ def read_taxipath_dbc(path):
         string_block_policy="within",
     )
     nodes = []
-    for record in dbc.records:
+    for record in dbc.iter_records():
         row = struct.unpack_from("<11I", record)
         nodes.append((row[1], row[2], row[3], row[7]))
     return nodes

@@ -9,7 +9,8 @@ from dbc import read_wdbc
 
 def generate(dbc_dir: Path, seed_path: Path, catalog_path: Path) -> dict:
     spell_path = dbc_dir / "Spell.dbc"
-    records = read_wdbc(spell_path).integer_rows()
+    spell_file = read_wdbc(spell_path)
+    records = spell_file.iter_integer_rows(1)
     by_id = {record[0] for record in records if record[0]}
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
     family_by_spell = {spell["id"]: spell["family_id"] for spell in catalog["spells"]}
@@ -50,7 +51,7 @@ def generate(dbc_dir: Path, seed_path: Path, catalog_path: Path) -> dict:
         "format_version": 2,
         "source": {
             "client_build": 12340,
-            "spell_sha256": hashlib.sha256(spell_path.read_bytes()).hexdigest(),
+            "spell_sha256": hashlib.sha256(spell_file.source).hexdigest(),
         },
         "classes": classes,
     }
