@@ -722,17 +722,20 @@ pub fn angular_distance(a: f32, b: f32) -> f32 {
     d.min(TAU - d)
 }
 
-fn horizontal_direction(from: WorldPosition, to: WorldPosition) -> Option<(f32, f32)> {
+fn horizontal_direction_and_distance(
+    from: WorldPosition,
+    to: WorldPosition,
+) -> Option<(f32, f32, f32)> {
     if from.map != to.map || !from.point.is_finite() || !to.point.is_finite() {
         return None;
     }
     let dx = to.point.x - from.point.x;
     let dy = to.point.y - from.point.y;
     let length = dx.hypot(dy);
-    if length < 0.001 {
+    if !length.is_finite() || length < 0.001 {
         return None;
     }
-    Some((dx / length, dy / length))
+    Some((dx / length, dy / length, length))
 }
 
 pub fn server_range_reposition(
@@ -741,15 +744,15 @@ pub fn server_range_reposition(
     correction: ServerRangeCorrection,
     attempt: u8,
 ) -> Option<Vec3> {
-    let (ux, uy) = horizontal_direction(mover, target)?;
+    let (ux, uy, distance) = horizontal_direction_and_distance(mover, target)?;
     let step = 2.5 + f32::from(attempt.min(3));
-    let sign = match correction {
-        ServerRangeCorrection::MoveCloser => 1.0,
-        ServerRangeCorrection::MoveFarther => -1.0,
+    let step = match correction {
+        ServerRangeCorrection::MoveCloser => step.min(distance),
+        ServerRangeCorrection::MoveFarther => -step,
     };
     Some(Vec3::new(
-        mover.point.x + ux * step * sign,
-        mover.point.y + uy * step * sign,
+        mover.point.x + ux * step,
+        mover.point.y + uy * step,
         mover.point.z,
     ))
 }
@@ -762,10 +765,10 @@ pub fn line_of_sight_reposition(
     target: WorldPosition,
     attempt: u8,
 ) -> Option<Vec3> {
-    let (ux, uy) = horizontal_direction(mover, target)?;
+    let (ux, uy, _) = horizontal_direction_and_distance(mover, target)?;
     let px = -uy;
     let py = ux;
-    let side = if attempt % 2 == 0 { 1.0 } else { -1.0 };
+    let side = if attempt.is_multiple_of(2) { 1.0 } else { -1.0 };
     let radius = 3.0 + f32::from(attempt.min(3));
     Some(Vec3::new(
         mover.point.x + px * radius * side,
@@ -1179,18 +1182,35 @@ mod tests {
         assert!(facing_requirement(&s, &command).is_none());
     }
 
+    fn positions_at_x(from: f32, to: f32) -> (WorldPosition, WorldPosition) {
+        let position = |x| WorldPosition {
+            map: 1,
+            point: Vec3::new(x, 0.0, 5.0),
+            orientation: 0.0,
+        };
+        (position(from), position(to))
+    }
+
+    #[test]
+    fn reposition_does_not_cross_a_nearby_target() {
+        let (mover, target) = positions_at_x(0.0, 1.0);
+        let closer =
+            server_range_reposition(mover, target, ServerRangeCorrection::MoveCloser, 3).unwrap();
+        assert!(closer.x > mover.point.x && closer.x <= target.point.x);
+    }
+
+    #[test]
+    fn reposition_rejects_overflowing_distance() {
+        let (mover, target) = positions_at_x(-f32::MAX, f32::MAX);
+        assert!(line_of_sight_reposition(mover, target, 0).is_none());
+        assert!(
+            server_range_reposition(mover, target, ServerRangeCorrection::MoveCloser, 0).is_none()
+        );
+    }
+
     #[test]
     fn authoritative_range_recovery_moves_in_the_requested_direction() {
-        let mover = WorldPosition {
-            map: 1,
-            point: Vec3::new(0.0, 0.0, 5.0),
-            orientation: 0.0,
-        };
-        let target = WorldPosition {
-            map: 1,
-            point: Vec3::new(10.0, 0.0, 5.0),
-            orientation: 0.0,
-        };
+        let (mover, target) = positions_at_x(0.0, 10.0);
         let closer =
             server_range_reposition(mover, target, ServerRangeCorrection::MoveCloser, 0).unwrap();
         let farther =
@@ -1201,16 +1221,7 @@ mod tests {
 
     #[test]
     fn los_reposition_is_deterministic_and_alternates_side() {
-        let mover = WorldPosition {
-            map: 1,
-            point: Vec3::new(0.0, 0.0, 5.0),
-            orientation: 0.0,
-        };
-        let target = WorldPosition {
-            map: 1,
-            point: Vec3::new(10.0, 0.0, 5.0),
-            orientation: 0.0,
-        };
+        let (mover, target) = positions_at_x(0.0, 10.0);
         let a = line_of_sight_reposition(mover, target, 0).unwrap();
         let b = line_of_sight_reposition(mover, target, 1).unwrap();
         assert!(a.y > 0.0 && b.y < 0.0);
