@@ -1407,11 +1407,17 @@ mod tests {
         }
     }
 
-    fn snapshot() -> Snapshot {
-        let mut state = AuthoritativeState::default();
-        state.revision = StateRevision(7);
+    fn in_world_state() -> AuthoritativeState {
+        let mut state = AuthoritativeState {
+            revision: StateRevision(7),
+            ..Default::default()
+        };
         state.session.in_world = true;
-        Snapshot::from_state(&state)
+        state
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot::from_state(&in_world_state())
     }
 
     fn battleground_snapshot(
@@ -1508,9 +1514,7 @@ mod tests {
 
     #[test]
     fn proactive_player_attacks_require_authorized_battleground_context() {
-        let mut state = AuthoritativeState::default();
-        state.revision = StateRevision(7);
-        state.session.in_world = true;
+        let mut state = in_world_state();
         state.position.player = Some(WorldPosition {
             map: 489,
             point: Vec3::new(0.0, 0.0, 0.0),
@@ -1575,9 +1579,7 @@ mod tests {
 
     #[test]
     fn group_loot_vote_requires_a_fresh_server_request_and_allowed_choice() {
-        let mut state = AuthoritativeState::default();
-        state.revision = StateRevision(7);
-        state.session.in_world = true;
+        let mut state = in_world_state();
         state.group.loot_method = Some(wow_state::group::GroupLootMethod::NeedBeforeGreed);
         state
             .group
@@ -1657,9 +1659,7 @@ mod tests {
     fn mailbox_snapshot(cod: Option<u64>, free_slots: u16) -> Snapshot {
         use wow_state::inventory::{MailAttachment, MailEntry};
 
-        let mut state = AuthoritativeState::default();
-        state.revision = StateRevision(7);
-        state.session.in_world = true;
+        let mut state = in_world_state();
         state.position.player = Some(WorldPosition {
             map: 1,
             point: Vec3::new(0.0, 0.0, 0.0),
@@ -1709,9 +1709,7 @@ mod tests {
             point: Vec3::new(0.0, 0.0, 0.0),
             orientation: 0.0,
         };
-        let mut state = AuthoritativeState::default();
-        state.revision = StateRevision(7);
-        state.session.in_world = true;
+        let mut state = in_world_state();
         state.session.character_guid = Some(1);
         state.position.player = Some(position);
         state.inventory.instances_authoritative = true;
@@ -2514,9 +2512,7 @@ mod tests {
 
     #[test]
     fn ammo_selection_requires_authoritative_compatible_bag_evidence() {
-        let mut state = AuthoritativeState::default();
-        state.revision = StateRevision(7);
-        state.session.in_world = true;
+        let mut state = in_world_state();
         state.session.character_guid = Some(7);
         state.capabilities.class_id = Some(3);
         state.inventory.equipment_slots_authoritative = true;

@@ -1105,7 +1105,7 @@ mod tests {
         let mut s = snapshot(
             WorldPosition {
                 map: 1,
-                point: Vec3::new(3.0, 0.799_881_756, 2.5),
+                point: Vec3::new(3.0, 0.799_881_76, 2.5),
                 orientation: 0.0,
             },
             WorldPosition {

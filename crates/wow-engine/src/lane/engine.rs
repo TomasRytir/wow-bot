@@ -1,5 +1,5 @@
 use super::{LaneMessage, LaneState};
-use crate::action::finalize;
+use crate::action::{ValidationContext, finalize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
@@ -2327,6 +2327,19 @@ impl LaneEngine {
         self.battleground_queue_retry_after = None;
         self.battleground_port_retry_after = None;
         self.battleground_exit_retry_after = None;
+    }
+
+    fn validation_context(&self) -> ValidationContext {
+        let maintenance = &self.runtime_tuning.maintenance;
+        ValidationContext {
+            current: self.state.stamp(),
+            stage: self.state.activation,
+            permissions: self.state.mission.permissions,
+            bank_keep_item_ids: maintenance.bank_keep_item_ids.clone(),
+            auto_professions_enabled: maintenance.auto_professions_enabled,
+            battleground_pvp_authorized: self.battleground_pvp_authorized(),
+            fresh_group_loot_rolls: self.fresh_group_loot_rolls(Instant::now()),
+        }
     }
 
     fn fresh_group_loot_rolls(&self, now: Instant) -> Vec<(EntityId, u32)> {
@@ -7155,17 +7168,7 @@ impl LaneEngine {
             );
             return true;
         }
-        match finalize(
-            &snapshot,
-            self.state.stamp(),
-            self.state.activation,
-            self.state.mission.permissions,
-            &self.runtime_tuning.maintenance.bank_keep_item_ids,
-            self.runtime_tuning.maintenance.auto_professions_enabled,
-            self.battleground_pvp_authorized(),
-            &self.fresh_group_loot_rolls(Instant::now()),
-            action,
-        ) {
+        match finalize(&snapshot, self.validation_context(), action) {
             ValidationOutcome::Sendable(action) => {
                 let repair_request =
                     matches!(original_command, GameplayCommand::RepairEquipment { .. });
@@ -7248,17 +7251,7 @@ impl LaneEngine {
         self.next_action = self.next_action.wrapping_add(1).max(1);
         self.next_task = self.next_task.wrapping_add(1).max(1);
 
-        match finalize(
-            snapshot,
-            self.state.stamp(),
-            self.state.activation,
-            self.state.mission.permissions,
-            &self.runtime_tuning.maintenance.bank_keep_item_ids,
-            self.runtime_tuning.maintenance.auto_professions_enabled,
-            self.battleground_pvp_authorized(),
-            &self.fresh_group_loot_rolls(Instant::now()),
-            face,
-        ) {
+        match finalize(snapshot, self.validation_context(), face) {
             ValidationOutcome::Sendable(face) => {
                 tracing::info!(lane=?self.state.lane, orientation=requirement.orientation, tolerance=requirement.tolerance, resume=?original_command, "shared facing precondition queued before targeted action");
                 let sent = self.proxy.send(WorkerToProxy::Action(face)).await.is_ok();
