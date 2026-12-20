@@ -7599,10 +7599,27 @@ fn bounded_candidates_within(
     origin: Vec3,
     max_distance: f32,
 ) -> Vec<Vec3> {
-    candidates.retain(|point| point.is_finite() && point.distance(origin) <= max_distance);
-    candidates.sort_by(|a, b| origin.distance(*a).total_cmp(&origin.distance(*b)));
-    candidates.dedup();
-    candidates.truncate(5);
+    const LIMIT: usize = 5;
+    let mut distances = [0.0; LIMIT];
+    let mut kept = 0;
+    // Keep the nearest distinct points in the processed prefix, in stable order.
+    for index in 0..candidates.len() {
+        let point = candidates[index];
+        let distance = point.distance(origin);
+        if !point.is_finite() || !(0.0..=max_distance).contains(&distance) {
+            continue;
+        }
+        let slot = distances[..kept].partition_point(|&d| d <= distance);
+        if slot == LIMIT || candidates[..kept].contains(&point) {
+            continue;
+        }
+        kept = (kept + 1).min(LIMIT);
+        candidates[slot..kept].rotate_right(1);
+        distances[slot..kept].rotate_right(1);
+        candidates[slot] = point;
+        distances[slot] = distance;
+    }
+    candidates.truncate(kept);
     candidates
 }
 
@@ -11738,6 +11755,16 @@ mod tests {
         // failures. Without that focus, normal quest ordering can choose 182.
         engine.clear_quest_search_focus(failed_search_work.id);
         assert_eq!(engine.next_incomplete_quest(), Some(182));
+    }
+
+    #[test]
+    fn equal_distance_candidates_keep_first_seen_order_without_duplicates() {
+        let point = |x| Vec3::new(x, 0.0, 0.0);
+        let input = [6.0, 1.0, -1.0, 1.0, 2.0, 3.0, 4.0].map(point);
+        assert_eq!(
+            bounded_candidates(input.to_vec(), point(0.0)),
+            [1.0, -1.0, 2.0, 3.0, 4.0].map(point)
+        );
     }
 
     #[test]
