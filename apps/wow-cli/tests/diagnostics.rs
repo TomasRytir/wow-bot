@@ -414,7 +414,28 @@ fn offline_debug_hooks_move_cast_and_verify_mock_home_arrival() {
         first["final"]["position"]["point"],
         json!({"x":20.0,"y":30.0,"z":5.0})
     );
-    assert_eq!(first["final"]["revision"], 11);
+    assert_eq!(first["final"]["revision"], 13);
+    assert_eq!(
+        first["steps"][2]["result"]["detail"]["channel_finished"],
+        true
+    );
+    assert_eq!(
+        first["steps"][2]["result"]["detail"]["arrival_observed"],
+        true
+    );
+
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    for (outcome, finished) in [("interrupted", false), ("finished_no_arrival", true)] {
+        scenario["home"]["channel"]["outcome"] = json!(outcome);
+        fs::write(&state, scenario.to_string()).unwrap();
+        let blocked = run();
+        let detail = &blocked["steps"][2]["result"]["detail"];
+        assert_eq!(blocked["completed"], false);
+        assert_eq!(detail["outcome"], outcome);
+        assert_eq!(detail["channel_finished"], finished);
+        assert_eq!(detail["arrival_observed"], false);
+        assert_eq!(blocked["final"]["position"]["map"], 1);
+    }
 
     let mut stale: Value = serde_json::from_slice(&fs::read(&script).unwrap()).unwrap();
     stale["actions"][1]["observed_revision"] = json!(7);

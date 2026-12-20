@@ -183,13 +183,19 @@ wowctl debug action-run --offline \
 
 The example moves to a synthetic position, finishes a mock self-cast,
 then uses a fixture item to return to the configured mock home. Each step
-shows the resulting position and revision. Movement and return-home
-observations advance the revision once. A cast advances it twice, once
+shows the resulting position and revision. A movement observation
+advances the revision once. A cast advances it twice, once
 for the start and once for the finish. Use the revision from the last
 observation for the next proposal. A script accepts at most 64 proposals.
 
-The return-home hook requires a matching backpack instance and an
-explicit fixture destination. It reports whether the mock position
-actually changed. The hook does not model pathing, collision, cooldowns,
-or server acceptance; `dispatched` is always false. Do not use the
-example as evidence of movement or a Hearthstone cast on a live realm.
+The return-home hook requires a matching backpack instance, a fixture
+destination, and a modeled channel result. The fixture can report
+`interrupted`, `finished_no_arrival`, or `arrived`. An interrupted channel
+or completion without a separate arrival observation stops the script
+without changing position. Channel start and end each advance the
+revision; an arrival advances it once more. The duration is simulated,
+not wall-clock time or a measurement of the live game's channel.
+
+The hook does not model pathing, collision, cooldowns, or server
+acceptance; `dispatched` is always false. Do not use the example as
+evidence of movement or a Hearthstone cast on a live realm.

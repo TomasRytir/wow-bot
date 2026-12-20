@@ -11,6 +11,7 @@
   "position": {"map": 1, "point": {"x": 0, "y": 0, "z": 5}, "orientation": 0},
   "home": {
     "item": 12,
+    "channel": {"spell": 52, "duration_ms": 9000, "outcome": "arrived"},
     "destination": {"map": 2, "point": {"x": 20, "y": 30, "z": 5}, "orientation": 0}
   }
 }

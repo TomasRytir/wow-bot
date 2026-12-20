@@ -19,6 +19,7 @@ use wow_state::{
 const VERSION: u8 = 1;
 const MAX_ACTIONS: usize = 64;
 const FIXTURE_CASTER: EntityId = EntityId(1);
+const MAX_CHANNEL_MS: u64 = 60_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +49,37 @@ struct Fixture {
 struct Home {
     item: u32,
     destination: WorldPosition,
+    channel: HomeChannel,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeChannel {
+    spell: u32,
+    duration_ms: u64,
+    outcome: ChannelOutcome,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChannelOutcome {
+    Interrupted,
+    FinishedNoArrival,
+    Arrived,
+}
+
+struct FixtureEffect {
+    detail: Value,
+    completed: bool,
+}
+
+impl FixtureEffect {
+    fn completed(detail: Value) -> Self {
+        Self {
+            detail,
+            completed: true,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -169,7 +201,7 @@ impl FixtureSession {
         );
         // The reducer advances the revision for each observation.
         ensure!(
-            fixture.revision <= u64::MAX - 2 * MAX_ACTIONS as u64,
+            fixture.revision <= u64::MAX - 3 * MAX_ACTIONS as u64 - MAX_CHANNEL_MS,
             "invalid_fixture_revision"
         );
         if let Some(position) = fixture.position {
@@ -177,6 +209,10 @@ impl FixtureSession {
         }
         if let Some(home) = &fixture.home {
             ensure!(home.item != 0, "invalid_home_item");
+            ensure!(
+                home.channel.spell != 0 && (1..=MAX_CHANNEL_MS).contains(&home.channel.duration_ms),
+                "invalid_home_channel"
+            );
             validate_position(home.destination)?;
         }
         let mut state = AuthoritativeState {
@@ -279,18 +315,22 @@ impl FixtureSession {
     }
 
     // Only accepts a command extracted from a successful LLM validation in this fixture.
-    fn simulate(&mut self, command: GameplayCommand) -> Option<Value> {
+    fn simulate(&mut self, command: GameplayCommand) -> Option<FixtureEffect> {
         match command {
             GameplayCommand::MoveTo(point) => {
                 self.observe_position(WorldPosition {
                     point,
                     ..self.state.position.player?
                 });
-                Some(json!({"type":"position_observed","simulated":true}))
+                Some(FixtureEffect::completed(
+                    json!({"type":"position_observed","simulated":true}),
+                ))
             }
             GameplayCommand::StopMovement => {
                 self.observe_position(self.state.position.player?);
-                Some(json!({"type":"movement_stopped","simulated":true}))
+                Some(FixtureEffect::completed(
+                    json!({"type":"movement_stopped","simulated":true}),
+                ))
             }
             GameplayCommand::Cast {
                 spell,
@@ -313,22 +353,68 @@ impl FixtureSession {
                         spell,
                     },
                 );
-                Some(json!({"type":"cast_finished","spell":spell,"simulated":true}))
+                Some(FixtureEffect::completed(
+                    json!({"type":"cast_finished","spell":spell,"simulated":true}),
+                ))
             }
-            GameplayCommand::UseItemInstance { item, .. } => {
-                let prior = self.state.position.player?;
-                let home = self
-                    .home
-                    .as_ref()
-                    .filter(|home| home.item == item)?
-                    .destination;
-                self.observe_position(home);
-                Some(
-                    json!({"type":"home_position_observed","position_changed":prior.map != home.map || prior.point != home.point,"simulated":true}),
-                )
-            }
+            GameplayCommand::UseItemInstance { item, .. } => self.simulate_home(item),
             _ => None,
         }
+    }
+
+    fn simulate_home(&mut self, item: u32) -> Option<FixtureEffect> {
+        let prior = self.state.position.player?;
+        let home = self.home.as_ref().filter(|home| home.item == item)?;
+        let destination = home.destination;
+        let channel = home.channel;
+        let started_at_ms = self.state.revision.get();
+        reduce(
+            &mut self.state,
+            ProtocolObservation::CastStarted {
+                caster: FIXTURE_CASTER,
+                spell: channel.spell,
+                started_at_ms,
+                ends_at_ms: started_at_ms + channel.duration_ms,
+            },
+        );
+        let mut detail = json!({"type":"home_channel","simulated":true,"spell":channel.spell,
+            "configured_duration_ms":channel.duration_ms,"channel_started":true,
+            "channel_finished":false,"arrival_observed":false,"position_changed":false});
+        if matches!(channel.outcome, ChannelOutcome::Interrupted) {
+            reduce(
+                &mut self.state,
+                ProtocolObservation::CastUpdated {
+                    caster: FIXTURE_CASTER,
+                    ends_at_ms: 0,
+                },
+            );
+            detail["outcome"] = json!("interrupted");
+            return Some(FixtureEffect {
+                detail,
+                completed: false,
+            });
+        }
+        reduce(
+            &mut self.state,
+            ProtocolObservation::CastFinished {
+                caster: FIXTURE_CASTER,
+                spell: channel.spell,
+            },
+        );
+        detail["channel_finished"] = json!(true);
+        if matches!(channel.outcome, ChannelOutcome::FinishedNoArrival) {
+            detail["outcome"] = json!("finished_no_arrival");
+            return Some(FixtureEffect {
+                detail,
+                completed: false,
+            });
+        }
+        self.observe_position(destination);
+        detail["outcome"] = json!("arrived");
+        detail["arrival_observed"] = json!(true);
+        detail["position_changed"] =
+            json!(prior.map != destination.map || prior.point != destination.point);
+        Some(FixtureEffect::completed(detail))
     }
 
     fn view(&self) -> Value {
@@ -348,7 +434,17 @@ impl FixtureSession {
         for (step, proposal) in script.actions.into_iter().enumerate() {
             let (action_result, ok) = match self.evaluate(proposal)? {
                 Evaluation::Accepted(command) => match self.simulate(command) {
-                    Some(observation) => (result("simulated", observation), true),
+                    Some(effect) => (
+                        result(
+                            if effect.completed {
+                                "simulated"
+                            } else {
+                                "incomplete"
+                            },
+                            effect.detail,
+                        ),
+                        effect.completed,
+                    ),
                     None => (
                         result("rejected", json!({"code":"fixture_effect_unavailable"})),
                         false,
@@ -399,6 +495,7 @@ pub fn schema(simulate: bool) -> Value {
         },
         "required_fixture_fields":["version","revision","in_world","stage"],
         "optional_fixture_fields":["desynchronized","allow_movement","allow_cast","allow_item","known_spells","backpack","position","home"],
+        "home_channel_outcomes":["interrupted","finished_no_arrival","arrived"],
         "dispatch":false,
     })
 }
