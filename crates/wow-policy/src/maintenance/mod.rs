@@ -4,7 +4,7 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
-use wow_domain::{EntityId, WorldPosition, time::Millis};
+use wow_domain::{EntityId, WorldPosition, percentage::whole_percent, time::Millis};
 use wow_state::{Snapshot, group::GroupLifecycle};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -77,18 +77,17 @@ pub fn select_player_recovery_item(snapshot: &Snapshot) -> Option<PlayerRecovery
     if player_entity.is_dead() || player_entity.in_combat() != Some(false) {
         return None;
     }
-    let (health, max_health) = player_entity.health.filter(|(_, maximum)| *maximum > 0)?;
-    let health_low = u64::from(health).saturating_mul(100) / u64::from(max_health)
-        <= u64::from(PLAYER_RECOVERY_HEALTH_TRIGGER_PERCENT);
+    let (health, max_health) = player_entity.health?;
+    let health_low =
+        whole_percent(health, max_health)? <= u64::from(PLAYER_RECOVERY_HEALTH_TRIGGER_PERCENT);
     let mana = if player_entity.power_type == Some(0) {
-        player_entity.power.filter(|(_, maximum)| *maximum > 0)
+        player_entity.power
     } else {
         None
     };
-    let mana_low = mana.is_some_and(|(current, maximum)| {
-        u64::from(current).saturating_mul(100) / u64::from(maximum)
-            <= u64::from(PLAYER_RECOVERY_MANA_TRIGGER_PERCENT)
-    });
+    let mana_low = mana
+        .and_then(|(current, maximum)| whole_percent(current, maximum))
+        .is_some_and(|percent| percent <= u64::from(PLAYER_RECOVERY_MANA_TRIGGER_PERCENT));
     if !health_low && !mana_low {
         return None;
     }
@@ -133,12 +132,11 @@ pub fn player_recovery_target_reached(
     current: u32,
     maximum: u32,
 ) -> bool {
-    maximum > 0
-        && u64::from(current).saturating_mul(100) / u64::from(maximum)
-            >= u64::from(match kind {
-                PlayerRecoveryKind::Food => PLAYER_RECOVERY_HEALTH_TARGET_PERCENT,
-                PlayerRecoveryKind::Drink => PLAYER_RECOVERY_MANA_TARGET_PERCENT,
-            })
+    let target = match kind {
+        PlayerRecoveryKind::Food => PLAYER_RECOVERY_HEALTH_TARGET_PERCENT,
+        PlayerRecoveryKind::Drink => PLAYER_RECOVERY_MANA_TARGET_PERCENT,
+    };
+    whole_percent(current, maximum).is_some_and(|percent| percent >= u64::from(target))
 }
 
 pub fn equipment_needs_repair(condition: wow_state::inventory::EquipmentCondition) -> bool {

@@ -16,9 +16,24 @@ impl Percentage {
     }
 }
 
+/// Calculate a whole percentage from unsigned resource counters.
+/// A zero maximum has no percentage. The result is not clamped.
+pub fn whole_percent(current: u32, maximum: u32) -> Option<u64> {
+    (u64::from(current) * 100).checked_div(u64::from(maximum))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_percent_handles_zero_floor_and_large_counters() {
+        assert_eq!(whole_percent(12, 0), None);
+        assert_eq!(whole_percent(0, 1), Some(0));
+        assert_eq!(whole_percent(1, 3), Some(33));
+        assert_eq!(whole_percent(u32::MAX, u32::MAX), Some(100));
+        assert_eq!(whole_percent(u32::MAX, 1), Some(429_496_729_500));
+    }
+
     #[test]
     fn zero_denominator_is_zero() {
         assert_eq!(Percentage::ratio(10, 0), Percentage(0.0));

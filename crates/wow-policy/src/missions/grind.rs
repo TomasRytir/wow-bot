@@ -1,4 +1,4 @@
-use wow_domain::EntityId;
+use wow_domain::{EntityId, distance::Yards, percentage::whole_percent};
 use wow_state::{Snapshot, entities::EntityKind};
 
 /// Keep voluntary Grind pulls within the legacy bounded observation horizon.
@@ -28,12 +28,12 @@ pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<
     }
 
     if player.health.is_some_and(|(health, max_health)| {
-        max_health > 0 && health.saturating_mul(100) < max_health.saturating_mul(45)
+        whole_percent(health, max_health).is_some_and(|percent| percent < 45)
     }) {
         return None;
     }
     if player_mana(player).is_some_and(|(mana, max_mana)| {
-        max_mana > 0 && mana.saturating_mul(100) < max_mana.saturating_mul(20)
+        whole_percent(mana, max_mana).is_some_and(|percent| percent < 20)
     }) {
         return None;
     }
@@ -55,11 +55,11 @@ pub fn select_named_grind_target(snapshot: &Snapshot, creature: &str) -> Option<
             })
             .filter_map(|target| {
                 let position = target.position?;
-                if position.map != player_position.map || !position.point.is_finite() {
+                if position.map != player_position.map {
                     return None;
                 }
-                let distance = player_position.point.distance(position.point);
-                if !distance.is_finite() || distance > GRIND_TARGET_MAX_DISTANCE_YARDS {
+                let Yards(distance) = Yards::between(player_position.point, position.point)?;
+                if distance > GRIND_TARGET_MAX_DISTANCE_YARDS {
                     return None;
                 }
                 if level_exceeds_safe_limit(player.level, target.level) {
@@ -137,10 +137,10 @@ fn pull_is_safe(
     }
 
     let health_ok = player.health.is_none_or(|(health, max_health)| {
-        max_health == 0 || health.saturating_mul(100) >= max_health.saturating_mul(75)
+        whole_percent(health, max_health).is_none_or(|percent| percent >= 75)
     });
     let mana_ok = player_mana(player).is_none_or(|(mana, max_mana)| {
-        max_mana == 0 || mana.saturating_mul(100) >= max_mana.saturating_mul(45)
+        whole_percent(mana, max_mana).is_none_or(|percent| percent >= 45)
     });
     health_ok && mana_ok
 }
@@ -196,6 +196,22 @@ mod tests {
             },
         );
         id
+    }
+
+    #[test]
+    fn large_health_counters_preserve_the_low_health_boundary() {
+        let (mut state, player) = snapshot();
+        let target = hostile(&mut state, 2, "Wolf", 7.0);
+        state.entities.0.get_mut(&player).unwrap().health = Some((400_000_000, 4_000_000_000));
+        assert_eq!(
+            select_named_grind_target(&Snapshot::from_state(&state), "Wolf"),
+            None
+        );
+        state.entities.0.get_mut(&player).unwrap().health = Some((1_800_000_000, 4_000_000_000));
+        assert_eq!(
+            select_named_grind_target(&Snapshot::from_state(&state), "Wolf"),
+            Some(target)
+        );
     }
 
     #[test]

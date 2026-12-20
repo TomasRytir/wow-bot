@@ -7,8 +7,8 @@ use std::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use wow_control_proto::WorkerToProxy;
-use wow_domain::time::Millis;
 use wow_domain::*;
+use wow_domain::{percentage::whole_percent, time::Millis};
 use wow_infra::logging::structured::{DiagnosticLogger, DiagnosticStream};
 use wow_policy::questing::{
     objectives::{ObjectiveResolution, resolve as resolve_objective, resolve_with_exclusions},
@@ -6514,8 +6514,7 @@ impl LaneEngine {
             .0
             .get(&player)
             .and_then(|entity| entity.health)
-            .filter(|(_, maximum)| *maximum > 0)
-            .map(|(health, maximum)| health.saturating_mul(100) / maximum);
+            .and_then(|(health, maximum)| whole_percent(health, maximum));
         let self_heal_available = wow_policy::combat::selector::has_legal_self_heal(snapshot);
         let healer = matches!(
             &self.state.mission.intent,
@@ -6537,8 +6536,7 @@ impl LaneEngine {
             .0
             .get(&target)
             .and_then(|entity| entity.health)
-            .filter(|(_, maximum)| *maximum > 0)
-            .map(|(health, maximum)| health.saturating_mul(100) / maximum);
+            .and_then(|(health, maximum)| whole_percent(health, maximum));
         let active_mana_work = healer || target_health.is_some_and(|health| health > 20);
         let now = Instant::now();
         let shared_lockout_ready =

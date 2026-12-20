@@ -1,4 +1,4 @@
-use wow_domain::EntityId;
+use wow_domain::{EntityId, percentage::whole_percent};
 use wow_state::{Snapshot, inventory::InventoryItemInstance};
 
 const POTION_SICKNESS_AURA: u32 = 53_787;
@@ -58,18 +58,10 @@ pub fn select_combat_potion(
         return None;
     }
 
-    let health_percent = snapshot
-        .state
-        .entities
-        .0
-        .get(&player)
-        .and_then(|entity| entity.health)
-        .filter(|(_, max)| *max > 0)
-        .map(|(health, max)| health.saturating_mul(100) / max);
+    let health_percent = player_health_percent(snapshot, player);
     let health_critical = health_threshold.is_some_and(|(threshold, self_heal_available)| {
-        health_percent.is_some_and(|health| {
-            u64::from(health) <= 15 || (u64::from(health) <= threshold && !self_heal_available)
-        })
+        health_percent
+            .is_some_and(|health| health <= 15 || (health <= threshold && !self_heal_available))
     });
 
     let mana = snapshot.state.entities.0.get(&player).and_then(|entity| {
@@ -165,15 +157,14 @@ fn emergency_player(snapshot: &Snapshot, target: EntityId) -> Option<EntityId> {
     Some(player)
 }
 
-fn player_health_percent(snapshot: &Snapshot, player: EntityId) -> Option<u32> {
+fn player_health_percent(snapshot: &Snapshot, player: EntityId) -> Option<u64> {
     snapshot
         .state
         .entities
         .0
         .get(&player)
         .and_then(|entity| entity.health)
-        .filter(|(_, maximum)| *maximum > 0)
-        .map(|(health, maximum)| health.saturating_mul(100) / maximum)
+        .and_then(|(health, maximum)| whole_percent(health, maximum))
 }
 
 fn item_name_has_cue(metadata: &wow_state::inventory::ItemTemplateMetadata, cues: &[&str]) -> bool {
@@ -416,6 +407,34 @@ mod tests {
         assert_eq!(
             (selected.item, selected.instance.guid, selected.spell),
             (101, EntityId(11), 900)
+        );
+    }
+
+    #[test]
+    fn large_health_counters_do_not_trigger_a_potion_at_half_health() {
+        let (mut state, target) = potion_state();
+        let player = EntityId(1);
+        state.entities.0.get_mut(&player).unwrap().health = Some((2_000_000_000, 4_000_000_000));
+        assert!(
+            select_combat_potion(
+                &Snapshot::from_state(&state),
+                target,
+                Some((25, false)),
+                None,
+                true
+            )
+            .is_none()
+        );
+        state.entities.0.get_mut(&player).unwrap().health = Some((600_000_000, 4_000_000_000));
+        assert!(
+            select_combat_potion(
+                &Snapshot::from_state(&state),
+                target,
+                Some((25, false)),
+                None,
+                true
+            )
+            .is_some()
         );
     }
 

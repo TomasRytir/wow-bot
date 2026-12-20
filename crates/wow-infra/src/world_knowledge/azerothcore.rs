@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::Path, sync::OnceLock};
-use wow_domain::Vec3;
+use wow_domain::{Vec3, distance::Yards};
 use wow_state::quests::QuestTargetKind;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -560,17 +560,15 @@ fn nearby_quest_start_locations(
                     return None;
                 }
                 let location = Vec3::new(spawn.x, spawn.y, spawn.z);
-                let distance = from.distance(location);
-                (location.is_finite() && distance.is_finite() && distance <= max_distance).then(
-                    || QuestStartLocation {
-                        quest_id: start.quest_id,
-                        giver_entry_id: start.giver_entry_id,
-                        giver_kind: start.giver_kind,
-                        giver_name: start.giver_name.clone(),
-                        location,
-                        distance,
-                    },
-                )
+                let Yards(distance) = Yards::between(from, location)?;
+                (distance <= max_distance).then(|| QuestStartLocation {
+                    quest_id: start.quest_id,
+                    giver_entry_id: start.giver_entry_id,
+                    giver_kind: start.giver_kind,
+                    giver_name: start.giver_name.clone(),
+                    location,
+                    distance,
+                })
             })
         })
         .collect::<Vec<_>>();
