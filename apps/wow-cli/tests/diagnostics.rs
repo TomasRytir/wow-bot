@@ -280,3 +280,94 @@ fn binary_reads_live_snapshot_from_synthetic_supervisor_socket() {
     assert_eq!(selected["navigation"], json!({"route":null}));
     assert!(selected.get("character").is_none());
 }
+
+#[test]
+fn model_preview_uses_the_real_validator_without_dispatching() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state.json");
+    let proposal = fixture.0.join("proposal.json");
+    let simulated = json!({
+        "version":1, "revision":7, "in_world":true, "stage":"act",
+        "allow_item":true, "allow_cast":true, "known_spells":[41],
+        "backpack":[{"item":12,"guid":34,"slot":2,"count":1}]
+    });
+    fs::write(&state, simulated.to_string()).unwrap();
+    let run = |revision, action: Value| {
+        fs::write(
+            &proposal,
+            json!({"version":1,"observed_revision":revision,"action":action}).to_string(),
+        )
+        .unwrap();
+        success(
+            fixture
+                .cli()
+                .args(["debug", "action-preview", "--offline", "--fixture"])
+                .arg(&state)
+                .arg("--input")
+                .arg(&proposal)
+                .arg("--json")
+                .output()
+                .unwrap(),
+        )
+    };
+    let item = json!({"type":"use_backpack_item","item":12,"guid":34,"slot":2});
+    let accepted = run(7, item.clone());
+    assert_eq!(accepted["outcome"], "would_accept");
+    assert_eq!(accepted["dispatched"], false);
+    assert_eq!(run(6, item.clone())["detail"]["code"], "stale_state");
+    let wrong_slot = json!({"type":"use_backpack_item","item":12,"guid":34,"slot":3});
+    assert_eq!(run(7, wrong_slot)["detail"]["code"], "stale_item_instance");
+    assert_eq!(
+        run(7, json!({"type":"cast_self","spell":42}))["detail"]["code"],
+        "unknown_spell"
+    );
+    assert_eq!(
+        run(7, json!({"type":"cast_self","spell":41}))["outcome"],
+        "would_accept"
+    );
+    assert_eq!(
+        run(7, json!({"type":"stop_movement"}))["detail"]["code"],
+        "permission_denied"
+    );
+    let mut disconnected = simulated;
+    disconnected["in_world"] = false.into();
+    fs::write(&state, disconnected.to_string()).unwrap();
+    assert_eq!(run(7, item)["detail"]["code"], "not_in_world");
+}
+
+#[test]
+fn model_preview_rejects_live_mode_and_unlisted_or_privileged_input() {
+    let fixture = Fixture::new();
+    let state = fixture.0.join("state.json");
+    let proposal = fixture.0.join("proposal.json");
+    fs::write(
+        &state,
+        r#"{"version":1,"revision":7,"in_world":true,"stage":"act"}"#,
+    )
+    .unwrap();
+    let output = fixture
+        .cli()
+        .args(["debug", "action-preview", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    for request in [
+        json!({"version":1,"observed_revision":7,"action":{"type":"raw","opcode":0}}),
+        json!({"version":1,"observed_revision":7,"action":{"type":"stop_movement"},"origin":"Operator"}),
+        json!({"version":1,"observed_revision":7,"action":{"type":"stop_movement","destination":"remote"}}),
+    ] {
+        fs::write(&proposal, request.to_string()).unwrap();
+        let output = fixture
+            .cli()
+            .args(["debug", "action-preview", "--offline", "--fixture"])
+            .arg(&state)
+            .arg("--input")
+            .arg(&proposal)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "invalid_debug_proposal");
+    }
+}

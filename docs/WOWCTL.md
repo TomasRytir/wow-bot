@@ -122,3 +122,46 @@ Not yet available: automatic failure capture and disk retention profiles,
 full deterministic runtime replay, complete candidate scoring, confirmed
 movement-arrival metrics, process/performance distributions, runtime
 setting updates, Windows named pipes and MCP integration.
+
+## Preview model actions offline
+
+The debug action preview is separate from the normal LLM mode. It does not
+pick a provider, connect to a worker, or send an action. Supply a model's
+JSON proposal and a separate, developer-owned synthetic state fixture.
+Keep the fixture out of the model's control.
+
+```sh
+wowctl schema debug.action_preview --json
+wowctl debug action-preview --offline --fixture state.json --input proposal.json --json
+```
+
+For a synthetic backpack-item test, use this fixture and proposal. These
+are fabricated item and instance identifiers, not a live Hearthstone:
+
+```json
+{
+  "version": 1,
+  "revision": 7,
+  "in_world": true,
+  "stage": "act",
+  "allow_item": true,
+  "backpack": [{"item": 12, "guid": 34, "slot": 2, "count": 1}]
+}
+```
+
+```json
+{
+  "version": 1,
+  "observed_revision": 7,
+  "action": {"type": "use_backpack_item", "item": 12, "guid": 34, "slot": 2}
+}
+```
+
+The production validator checks the proposal as an LLM action, not as an
+operator action. The preview supports movement, stop, a known self-cast,
+and use of an observed backpack item. State revision, activation stage,
+permissions, and item-instance checks can reject a proposal. The preview
+always reports `dispatched: false`. A `would_accept` result does not confirm
+a cast, cooldown, server response, route, or arrival. The command does not
+reconnect a session or accept raw commands, packets, or authentication
+operations.

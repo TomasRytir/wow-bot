@@ -12,13 +12,17 @@ use wow_infra::{
     config::data_dir::AppPaths,
     logging::structured::{DiagnosticStream, diagnostic_snapshot_path},
 };
+mod action_preview;
 mod events;
 mod replay;
 
 const GROUPS: &[(&str, &str)] = &[
     ("bot", "list status snapshot pause resume auto manual"),
     ("events", "query tail wait count export"),
-    ("debug", "errors timeline bundle capture explain"),
+    (
+        "debug",
+        "errors timeline bundle capture explain action-preview",
+    ),
     (
         "navigation",
         "status route waypoints geometry history export replay",
@@ -80,7 +84,8 @@ fn cli() -> Command {
         ("limit", "Maximum rows (1..10000)"),
         ("timeout", "Wait limit in seconds"),
         ("output", "New output file or bundle directory"),
-        ("input", "JSON replay or baseline file"),
+        ("input", "JSON replay, baseline or model proposal file"),
+        ("fixture", "Synthetic state file for offline action preview"),
         ("candidate", "Candidate JSON file"),
         ("data-root", "AzerothCore data root for route replay"),
         ("fields", "Comma-separated dotted JSON paths"),
@@ -271,6 +276,7 @@ fn schemas(selector: Option<&str>) -> Result<Value> {
             "geometry",
             "route",
         ][..],
+        "debug.action_preview" => return Ok(action_preview::schema()),
         "bot.snapshot" => &[
             "format_version",
             "lane",
@@ -350,7 +356,8 @@ fn execute(m: &ArgMatches) -> Result<()> {
             &json!({
                 "format_version":1,"build":env!("CARGO_PKG_VERSION"),
                 "commands":GROUPS,"top_level":SIMPLE,"local_ipc":cfg!(unix),
-                "schemas":["event","movement_step_rejected","bot.snapshot"],
+                "schemas":["event","movement_step_rejected","bot.snapshot","debug.action_preview"],
+                "offline_model_action_preview":true,
                 "controls":["pause","resume","auto","manual","quest start","mission cancel"],
                 "not_supported":["start worker","stop worker","edit runtime configuration",
                     "complete policy candidate traces","automatic flight recorder","full runtime replay"]
@@ -359,6 +366,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
     }
     if group == "schema" {
         return emit(m, &schemas(selector)?);
+    }
+    if (group, op) == ("debug", "action-preview") {
+        return action_preview::run(m);
     }
     if group == "replay" || (group == "navigation" && op == "replay") {
         return replay::run(m, op);

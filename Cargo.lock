@@ -3345,11 +3345,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
  "serde_json",
  "wow-control-proto",
  "wow-domain",
+ "wow-engine",
  "wow-infra",
  "wow-navigation",
+ "wow-state",
 ]
 
 [[package]]
