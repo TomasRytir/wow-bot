@@ -14,6 +14,7 @@ use wow_infra::{
 };
 mod action_preview;
 mod events;
+mod live_action;
 mod replay;
 
 const GROUPS: &[(&str, &str)] = &[
@@ -21,7 +22,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("events", "query tail wait count export"),
     (
         "debug",
-        "errors timeline bundle capture explain action-preview action-run",
+        "errors timeline bundle capture explain action-preview action-run action-submit",
     ),
     (
         "navigation",
@@ -84,7 +85,10 @@ fn cli() -> Command {
         ("limit", "Maximum rows (1..10000)"),
         ("timeout", "Wait limit in seconds"),
         ("output", "New output file or bundle directory"),
-        ("input", "JSON replay, baseline or model proposal file"),
+        (
+            "input",
+            "JSON replay, baseline, model proposal or typed action file",
+        ),
         ("fixture", "Synthetic state file for offline action preview"),
         ("candidate", "Candidate JSON file"),
         ("data-root", "AzerothCore data root for route replay"),
@@ -95,7 +99,7 @@ fn cli() -> Command {
     ] {
         app = app.arg(Arg::new(name).long(name).global(true).help(hint));
     }
-    for flag in ["json", "jsonl", "follow", "offline", "dry-run"] {
+    for flag in ["json", "jsonl", "follow", "offline", "dry-run", "execute"] {
         app = app.arg(
             Arg::new(flag)
                 .long(flag)
@@ -278,6 +282,7 @@ fn schemas(selector: Option<&str>) -> Result<Value> {
         ][..],
         "debug.action_preview" => return Ok(action_preview::schema(false)),
         "debug.action_run" => return Ok(action_preview::schema(true)),
+        "debug.action_submit" => return Ok(live_action::schema()),
         "bot.snapshot" => &[
             "format_version",
             "lane",
@@ -340,6 +345,10 @@ fn execute(m: &ArgMatches) -> Result<()> {
     let selector = val(args, "selector").or(val(m, "bot")).or(val(m, "lane"));
     let offline = m.get_flag("offline") || val(m, "run").is_some();
     anyhow::ensure!(
+        !m.get_flag("execute") || (group, op) == ("debug", "action-submit"),
+        "invalid_arguments"
+    );
+    anyhow::ensure!(
         !(m.get_flag("json") && m.get_flag("jsonl"))
             && !(val(m, "fields").is_some() && val(m, "include").is_some())
             && (val(m, "include").is_none() || (group, op) == ("bot", "snapshot")),
@@ -357,7 +366,7 @@ fn execute(m: &ArgMatches) -> Result<()> {
             &json!({
                 "format_version":1,"build":env!("CARGO_PKG_VERSION"),
                 "commands":GROUPS,"top_level":SIMPLE,"local_ipc":cfg!(unix),
-                "schemas":["event","movement_step_rejected","bot.snapshot","debug.action_preview","debug.action_run"],
+                "schemas":["event","movement_step_rejected","bot.snapshot","debug.action_preview","debug.action_run","debug.action_submit"],
                 "offline_model_action_preview":true,
                 "offline_model_action_runner":true,
                 "controls":["pause","resume","auto","manual","quest start","mission cancel"],
@@ -379,6 +388,9 @@ fn execute(m: &ArgMatches) -> Result<()> {
         Some(p) => AppPaths::from_root(p),
         None => AppPaths::discover().map_err(anyhow::Error::msg)?,
     };
+    if (group, op) == ("debug", "action-submit") {
+        return live_action::run(m, &paths, selector, offline);
+    }
     if group == "config" && matches!(op, "validate" | "diff") {
         anyhow::ensure!(op != "diff" || !offline, "invalid_arguments");
         let (cfg, ignored) = wow_infra::config::source::load_toml_with_notices(need(m, "config")?)

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use wow_domain::{LaneId, Mission, PauseReasons, WorkerGeneration};
+use wow_domain::{DebugGameplayRequest, LaneId, Mission, PauseReasons, WorkerGeneration};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SupervisorCommand {
     StartLane(LaneId),
@@ -18,6 +18,10 @@ pub enum SupervisorCommand {
         clear: PauseReasons,
     },
     Shutdown,
+    DebugAction {
+        lane: LaneId,
+        request: DebugGameplayRequest,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum WorkerEvent {
@@ -48,7 +52,7 @@ pub struct OperatorRequest {
     pub operation: OperatorOperation,
     pub selector: Option<String>,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperatorOperation {
     Status,
@@ -58,4 +62,41 @@ pub enum OperatorOperation {
     Manual,
     Quest,
     Clear,
+    DebugAction(DebugGameplayRequest),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wow_domain::DebugGameplayAction;
+
+    #[test]
+    fn debug_action_survives_the_supervisor_worker_frame() {
+        let message = crate::SupervisorWire::Command(SupervisorCommand::DebugAction {
+            lane: LaneId(8),
+            request: DebugGameplayRequest {
+                request_id: 24,
+                expected_run_id: "test-run".into(),
+                expected_worker: WorkerGeneration(1),
+                expires_unix_ms: 100,
+                action: DebugGameplayAction::CastSelf { spell: 31 },
+            },
+        });
+        let wire = serde_json::to_vec(&message).unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&wire),
+            Ok(crate::SupervisorWire::Command(
+                SupervisorCommand::DebugAction {
+                    lane: LaneId(8),
+                    request: DebugGameplayRequest {
+                        request_id: 24,
+                        expected_run_id,
+                        expected_worker: WorkerGeneration(1),
+                        expires_unix_ms: 100,
+                        action: DebugGameplayAction::CastSelf { spell: 31 },
+                    },
+                }
+            )) if expected_run_id == "test-run"
+        ));
+    }
 }

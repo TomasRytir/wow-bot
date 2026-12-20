@@ -199,3 +199,37 @@ not wall-clock time or a measurement of the live game's channel.
 The hook does not model pathing, collision, cooldowns, or server
 acceptance; `dispatched` is always false. Do not use the example as
 evidence of movement or a Hearthstone cast on a live realm.
+
+### Submit one live debug action (off by default)
+
+The supervisor must be started with `--enable-debug-actions`. This flag
+does not log in a worker or give it new gameplay permissions. It exposes
+one typed operator request through the existing private socket. The worker
+still requires an authorized in-world session and bot ownership. The CLI
+pins the request to a fresh run and worker snapshot. The worker rejects
+a paused lane, human control, or an existing cast it cannot safely interrupt.
+Use this on an approved private test realm.
+
+```sh
+wowctl schema debug.action_submit --json
+wowctl debug action-submit 1 --execute --input action.json --timeout 40 --json
+```
+
+For a known self-cast, the action has the form
+`{"type":"cast_self","spell":41}`. Here `41` is an example, not a spell
+recommendation. Backpack item use requires an observed item ID, instance
+GUID, slot, on-use spell ID, and an expected arrival position (a map,
+`point` with `x`, `y`, and `z`, and an orientation). Use only observations
+from the current character; do not guess identifiers or coordinates.
+
+A queue acknowledgment does not mean the worker executed the action.
+The CLI waits for a terminal worker event for its request only. If that
+outcome is unknown, inspect the worker before retrying. A self-cast finish
+is the observed cast result, not proof it affected a target. A Hearthstone
+channel finish alone is not arrival. The worker needs a matching world-change
+observation; a same-map teleport without that evidence can remain unconfirmed.
+If bot-owned movement must stop first, the worker waits for the normal
+transport acknowledgment and revalidates before sending the action.
+Neither the command nor its tests alter login, realm protections, or player
+takeover rules. The offline fixture commands above do not
+require the supervisor flag and do not dispatch.

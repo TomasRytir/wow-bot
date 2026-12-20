@@ -1,10 +1,16 @@
 use wow_domain::{
-    ActivationStage, Mission, MovementEpoch, OwnershipGeneration, PauseReasons, ProposedAction,
+    ActionId, ActivationStage, DebugGameplayRequest, Mission, MovementEpoch, OwnershipGeneration,
+    PauseReasons, ProposedAction,
 };
 use wow_state::ProtocolObservation;
 pub enum LaneMessage {
     Observation(ProtocolObservation),
     Propose(ProposedAction),
+    DebugAction(DebugGameplayRequest),
+    DebugTransportResult {
+        action: ActionId,
+        accepted: bool,
+    },
     ReplaceMission(Mission),
     SetPause(PauseReasons),
     UpdatePause {

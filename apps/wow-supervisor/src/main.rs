@@ -126,11 +126,15 @@ struct Args {
     config: Option<PathBuf>,
     worker_bin: Option<PathBuf>,
     data_root: Option<PathBuf>,
+    #[cfg(unix)]
+    enable_debug_actions: bool,
 }
 fn args() -> Result<Args> {
     let mut config = None;
     let mut worker_bin = None;
     let mut data_root = None;
+    #[cfg(unix)]
+    let mut enable_debug_actions = false;
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -149,9 +153,15 @@ fn args() -> Result<Args> {
                     it.next().context("--data-root requires a path")?,
                 ))
             }
+            #[cfg(unix)]
+            "--enable-debug-actions" => enable_debug_actions = true,
             "--help" | "-h" => {
                 println!(
                     "usage: wow-bot-supervisor [--config path] [--worker-bin path] [--data-root path]"
+                );
+                #[cfg(unix)]
+                println!(
+                    "--enable-debug-actions allows typed commands on the local operator socket"
                 );
                 println!("default config and writable bot data are stored in <repo>/wow-bot-data");
                 println!("set WOW_BOT_HOME to override the repo-local bot-owned data directory");
@@ -164,6 +174,8 @@ fn args() -> Result<Args> {
         config,
         worker_bin,
         data_root,
+        #[cfg(unix)]
+        enable_debug_actions,
     })
 }
 
@@ -348,7 +360,8 @@ async fn main() -> Result<()> {
                 | SupervisorCommand::StopLane(lane)
                 | SupervisorCommand::SetPause { lane, .. }
                 | SupervisorCommand::UpdatePause { lane, .. }
-                | SupervisorCommand::ReplaceMission { lane, .. } => {
+                | SupervisorCommand::ReplaceMission { lane, .. }
+                | SupervisorCommand::DebugAction { lane, .. } => {
                     if let Some(route) = dispatch_routes.get(lane) {
                         let _ = route.command_tx.send(command).await;
                     }
@@ -364,6 +377,7 @@ async fn main() -> Result<()> {
         &config,
         &terminal_routes,
         supervisor_tx.clone(),
+        args.enable_debug_actions,
     )
     .map_err(|e| tracing::warn!(%e,"local controls unavailable"))
     .ok();

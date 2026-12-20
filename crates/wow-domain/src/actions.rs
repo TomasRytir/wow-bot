@@ -1,4 +1,4 @@
-use crate::{ActionId, EntityId, TaskId, ValidityStamp, Vec3};
+use crate::{ActionId, EntityId, TaskId, ValidityStamp, Vec3, WorkerGeneration, WorldPosition};
 use serde::{Deserialize, Serialize};
 
 /// Spell used by the captured WotLK client to open quest-item game objects.
@@ -36,6 +36,32 @@ pub enum PlanOrigin {
     Operator,
     Recovery,
     GroupPolicy,
+}
+
+/// A bounded request from the local debug operator interface, not an authorization.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebugGameplayRequest {
+    pub request_id: u64,
+    pub expires_unix_ms: u64,
+    pub expected_run_id: String,
+    pub expected_worker: WorkerGeneration,
+    pub action: DebugGameplayAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DebugGameplayAction {
+    CastSelf {
+        spell: u32,
+    },
+    UseBackpackItem {
+        item: u32,
+        item_guid: EntityId,
+        backpack_slot: u8,
+        channel_spell: u32,
+        arrival: WorldPosition,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

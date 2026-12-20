@@ -28,6 +28,7 @@ struct Operator {
     routes: Vec<TerminalRoute>,
     tx: mpsc::Sender<SupervisorCommand>,
     status: Value,
+    debug_actions_enabled: bool,
 }
 
 impl Operator {
@@ -81,6 +82,26 @@ impl Operator {
             Op::Manual => self.terminal(lane, ".bot off").await,
             Op::Quest => self.terminal(lane, ".bot quest").await,
             Op::Clear => self.terminal(lane, ".bot clear").await,
+            Op::DebugAction(request) => {
+                if !self.debug_actions_enabled {
+                    return json!({"error":"debug_actions_disabled"});
+                }
+                if Some(request.expected_run_id.as_str()) != self.status["run_id"].as_str() {
+                    return json!({"error":"debug_session_changed"});
+                }
+                if request.expires_unix_ms <= Millis::wall_clock_now().0 {
+                    return json!({"error":"debug_action_expired"});
+                }
+                let request_id = request.request_id;
+                if self
+                    .tx
+                    .try_send(SupervisorCommand::DebugAction { lane, request })
+                    .is_err()
+                {
+                    return json!({"error":"dispatch_unavailable"});
+                }
+                json!({"queued":true,"applied":null,"lane":lane,"request_id":request_id,"run_id":self.status["run_id"]})
+            }
         }
     }
 
@@ -166,6 +187,7 @@ pub fn listen(
     config: &AppConfig,
     routes: &HashMap<String, Vec<TerminalRoute>>,
     tx: mpsc::Sender<SupervisorCommand>,
+    debug_actions_enabled: bool,
 ) -> io::Result<Endpoint> {
     let dir = state.join("operator");
     wow_infra::security::paths::reject_symlink_path(&dir)?;
@@ -208,13 +230,14 @@ pub fn listen(
         .filter(|a| a.enabled)
         .map(|a| (a.lane, a.bot_id.clone()))
         .collect::<Vec<_>>();
-    let status = json!({"version":PROTOCOL_VERSION,"run_id":run,"pid":std::process::id(),"lanes":lanes.iter().map(|l|l.0).collect::<Vec<_>>(),
+    let status = json!({"version":PROTOCOL_VERSION,"run_id":run,"pid":std::process::id(),"debug_actions_enabled":debug_actions_enabled,"lanes":lanes.iter().map(|l|l.0).collect::<Vec<_>>(),
         "config":{"worker_queue":config.runtime.worker_queue,"handshake_timeout_ms":config.runtime.handshake_timeout_ms,"tuning":config.runtime.runtime_tuning}});
     let op = Arc::new(Operator {
         lanes,
         status,
         routes: routes.values().flatten().cloned().collect(),
         tx,
+        debug_actions_enabled,
     });
     let task = tokio::spawn(async move {
         let mut clients = JoinSet::new();
@@ -312,7 +335,7 @@ mod tests {
     async fn control_socket_resolves_aliases_and_only_toggles_operator_pause() {
         let root = TestRoot::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx).unwrap();
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
         assert_eq!(send(&server.path, Op::Status, "SAMPLE").await["lane"], 2);
         assert_eq!(
             send(&server.path, Op::Pause, "synthetic").await["error"],
@@ -334,11 +357,99 @@ mod tests {
         assert!(!path.exists());
     }
 
+    fn cast_self(expires_unix_ms: u64) -> Op {
+        Op::DebugAction(wow_domain::DebugGameplayRequest {
+            request_id: 7,
+            expected_run_id: "test-run".into(),
+            expected_worker: WorkerGeneration(1),
+            expires_unix_ms,
+            action: wow_domain::DebugGameplayAction::CastSelf { spell: 31 },
+        })
+    }
+
+    #[tokio::test]
+    async fn debug_command_is_disabled_by_default() {
+        let root = TestRoot::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
+        assert_eq!(
+            send(&server.path, Op::Status, "sample").await["debug_actions_enabled"],
+            false
+        );
+        let expires = Millis::wall_clock_now().0 + 5000;
+        assert_eq!(
+            send(&server.path, cast_self(expires), "sample").await["error"],
+            "debug_actions_disabled"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn debug_command_requires_one_lane_and_queues_only_fresh_requests() {
+        let root = TestRoot::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, true).unwrap();
+        let expires = Millis::wall_clock_now().0 + 5000;
+
+        let without_selector = OperatorRequest {
+            version: PROTOCOL_VERSION,
+            operation: cast_self(expires),
+            selector: None,
+        };
+        assert_eq!(
+            raw(
+                &server.path,
+                &serde_json::to_vec(&without_selector).unwrap()
+            )
+            .await["error"],
+            "selector_required"
+        );
+        assert_eq!(
+            send(&server.path, cast_self(expires), "all").await["error"],
+            "unknown_lane"
+        );
+        assert_eq!(
+            send(&server.path, cast_self(0), "sample").await["error"],
+            "debug_action_expired"
+        );
+        let Op::DebugAction(mut wrong_run) = cast_self(expires) else {
+            unreachable!()
+        };
+        wrong_run.expected_run_id = "other-run".into();
+        assert_eq!(
+            send(&server.path, Op::DebugAction(wrong_run), "sample").await["error"],
+            "debug_session_changed"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let result = send(&server.path, cast_self(expires), "sample").await;
+        assert_eq!(result["queued"], true);
+        assert!(result["applied"].is_null());
+        assert_eq!(result["request_id"], 7);
+        assert_eq!(result["run_id"], "test-run");
+        assert!(matches!(rx.try_recv(), Ok(SupervisorCommand::DebugAction {
+            lane: LaneId(2),
+            request: wow_domain::DebugGameplayRequest {
+                request_id: 7,
+                expires_unix_ms,
+                expected_run_id,
+                expected_worker: WorkerGeneration(1),
+                action: wow_domain::DebugGameplayAction::CastSelf { spell: 31 },
+            }
+        }) if expires_unix_ms == expires && expected_run_id == "test-run"));
+    }
+
     #[tokio::test]
     async fn idle_client_does_not_block_status_or_oversized_request_rejection() {
         let root = TestRoot::new();
         let (tx, _) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx).unwrap();
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
         let _idle = UnixStream::connect(&server.path).await.unwrap();
         let status = timeout(
             Duration::from_secs(1),
@@ -366,7 +477,7 @@ mod tests {
                 sender,
             }],
         )]);
-        let server = listen(&root.0, "test-run", &config(), &routes, tx).unwrap();
+        let server = listen(&root.0, "test-run", &config(), &routes, tx, false).unwrap();
         let (reply, ()) = tokio::join!(send(&server.path, Op::Auto, "sample"), async {
             let command = receiver.recv().await.unwrap();
             assert_eq!(command.text, ".bot on");
@@ -383,13 +494,23 @@ mod tests {
         let dir = root.0.join("operator");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx.clone()).is_err());
+        assert!(
+            listen(
+                &root.0,
+                "test-run",
+                &config(),
+                &HashMap::new(),
+                tx.clone(),
+                false
+            )
+            .is_err()
+        );
         fs::remove_dir(&dir).unwrap();
 
         let private = root.0.join("private");
         fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
         std::os::unix::fs::symlink(&private, &dir).unwrap();
-        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx).is_err());
+        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).is_err());
         assert!(!private.join("ctl").exists());
     }
 
@@ -397,7 +518,7 @@ mod tests {
     async fn dropping_server_does_not_unlink_replacement_file() {
         let root = TestRoot::new();
         let (tx, _) = mpsc::channel(4);
-        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx).unwrap();
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).unwrap();
         let path = server.path.clone();
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"replacement").unwrap();
@@ -414,9 +535,19 @@ mod tests {
         let path = dir.join("ctl");
         let listener = UnixListener::bind(&path).unwrap();
         let inode = path.symlink_metadata().unwrap().ino();
-        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx.clone()).is_err());
+        assert!(
+            listen(
+                &root.0,
+                "test-run",
+                &config(),
+                &HashMap::new(),
+                tx.clone(),
+                false
+            )
+            .is_err()
+        );
         drop(listener);
-        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx).is_err());
+        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx, false).is_err());
         assert_eq!(path.symlink_metadata().unwrap().ino(), inode);
     }
 }

@@ -18,6 +18,9 @@ use wow_policy::questing::{
 };
 use wow_state::{ProtocolObservation, Snapshot, reduce};
 
+mod debug_action;
+use debug_action::PendingDebugAction;
+
 #[derive(Clone, Debug)]
 struct PendingMovement {
     runtime: crate::movement::MovementRuntime,
@@ -459,6 +462,8 @@ pub struct LaneEngine {
     current_work: Option<QuestWorkRuntime>,
     last_wait_reason: Option<String>,
     last_dispatch: DispatchOutcome,
+    pending_debug: Option<PendingDebugAction>,
+    debug_request_history: Vec<(u64, u64)>,
     movement_controller: Option<wow_navigation::MovementController>,
     transport_routes: Option<wow_navigation::transports::ValidatedTransportRoutes>,
     runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning,
@@ -561,6 +566,8 @@ impl LaneEngine {
             current_work: None,
             last_wait_reason: None,
             last_dispatch: DispatchOutcome::Rejected,
+            pending_debug: None,
+            debug_request_history: Vec::new(),
             movement_controller: None,
             transport_routes: None,
             runtime_tuning: wow_infra::config::runtime_data::RuntimeTuning::default(),
@@ -937,11 +944,15 @@ impl LaneEngine {
                 }
             }
         }
+        self.finish_debug_action("cancelled", "worker_shutdown");
     }
 
     async fn handle(&mut self, msg: LaneMessage) -> bool {
+        self.update_debug_action();
+
         match msg {
             LaneMessage::Observation(o) => {
+                self.observe_debug_action(&o);
                 match &o {
                     ProtocolObservation::InventoryInstances { items } => {
                         let before = &self.state.authoritative.inventory.items;
@@ -1034,7 +1045,7 @@ impl LaneEngine {
                     }
                     _ => Vec::new(),
                 };
-                if !item_templates_to_query.is_empty() {
+                if self.pending_debug.is_none() && !item_templates_to_query.is_empty() {
                     let missing: Vec<u32> = item_templates_to_query
                         .into_iter()
                         .filter(|item| {
@@ -1674,12 +1685,24 @@ impl LaneEngine {
                     return false;
                 }
             }
-            LaneMessage::Shutdown => return false,
+            LaneMessage::DebugAction(request) => self.start_debug_action(request),
+            LaneMessage::DebugTransportResult { action, accepted } => {
+                self.debug_transport_result(action, accepted);
+            }
+            LaneMessage::Shutdown => {
+                self.finish_debug_action("cancelled", "worker_shutdown");
+                return false;
+            }
         }
+        self.update_debug_action();
         true
     }
 
     async fn tick_mission(&mut self) -> bool {
+        self.update_debug_action();
+        if self.pending_debug.is_some() {
+            return true;
+        }
         if !self.state.runnable() {
             self.pending_dismount = None;
             self.waiting(format!("lane paused by {:?}", self.state.pause));
@@ -4419,6 +4442,9 @@ impl LaneEngine {
     }
 
     async fn tick_movement(&mut self) -> bool {
+        if self.pending_debug.is_some() {
+            return true;
+        }
         let Some(mut movement) = self.pending_movement.take() else {
             return true;
         };
@@ -7034,6 +7060,10 @@ impl LaneEngine {
     }
 
     async fn submit(&mut self, action: ProposedAction) -> bool {
+        if self.pending_debug.is_some() {
+            self.last_dispatch = DispatchOutcome::Rejected;
+            return true;
+        }
         let id = action.id;
         let origin = action.origin;
         let task = action.task;

@@ -463,3 +463,127 @@ fn debug_action_runner_requires_explicit_offline_mode() {
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["code"], "invalid_arguments");
 }
+
+#[test]
+fn live_debug_action_requires_explicit_opt_in_before_connecting() {
+    let fixture = Fixture::new();
+    for args in [
+        &["debug", "action-submit", "1", "--input", "ignored.json"][..],
+        &[
+            "debug",
+            "action-submit",
+            "1",
+            "--execute",
+            "--offline",
+            "--input",
+            "ignored.json",
+        ][..],
+        &["bot", "pause", "1", "--execute"][..],
+    ] {
+        let result = fixture.cli().args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "invalid_arguments");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_debug_cli_treats_queue_ack_as_distinct_from_worker_result() {
+    use std::{
+        io::{Read, Write},
+        os::unix::{fs::DirBuilderExt, net::UnixListener},
+    };
+    let marker = Fixture::new();
+    let base = if Path::new("/private/tmp").exists() {
+        PathBuf::from("/private/tmp")
+    } else {
+        fs::canonicalize("/tmp").unwrap()
+    };
+    let home = Fixture(
+        base.join(marker.0.file_name().unwrap())
+            .with_extension("debug-sock"),
+    );
+    let dir = home.0.join("state/operator");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)
+        .unwrap();
+    let listener = UnixListener::bind(dir.join("ctl")).unwrap();
+    let path = home.0.join("proposal.json");
+    fs::write(&path, br#"{"type":"cast_self","spell":41}"#).unwrap();
+    let log = diagnostic_path(
+        &home.0.join("logs"),
+        DiagnosticStream::Transition,
+        LaneId(1),
+    );
+    let snapshot =
+        wow_infra::logging::structured::diagnostic_snapshot_path(&home.0.join("logs"), LaneId(1));
+    fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    fs::write(&snapshot,json!({
+        "format_version":1,"lane":1,"run_id":"synthetic","worker":3,
+        "unix_ms":wow_domain::time::Millis::wall_clock_now().0,"authenticated":true,"in_world":true
+    }).to_string()).unwrap();
+    let controller = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut input = String::new();
+        sock.read_to_string(&mut input).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&input).unwrap()["operation"],
+            "status"
+        );
+        sock.write_all(
+            br#"{"version":1,"lane":1,"run_id":"synthetic","debug_actions_enabled":true}"#,
+        )
+        .unwrap();
+        drop(sock);
+        let (mut sock, _) = listener.accept().unwrap();
+        input.clear();
+        sock.read_to_string(&mut input).unwrap();
+        let call: Value = serde_json::from_str(&input).unwrap();
+        let action = &call["operation"]["debug_action"];
+        assert_eq!(action["action"], json!({"type":"cast_self","spell":41}));
+        assert_eq!(action["expected_run_id"], "synthetic");
+        assert_eq!(action["expected_worker"], 3);
+        let id = action["request_id"].as_u64().unwrap();
+        let reply = json!({"version":1,"queued":true,"applied":false,"lane":1,"request_id":id,"run_id":"synthetic"});
+        sock.write_all(reply.to_string().as_bytes()).unwrap();
+        drop(sock);
+        let logger = DiagnosticLogger::new(
+            "synthetic",
+            [(DiagnosticStream::Transition, LaneId(1), log)],
+        );
+        logger.record(
+            DiagnosticStream::Transition,
+            LaneId(1),
+            "debug_action_status",
+            json!({"request_id":id,"status":"submitted","terminal":false}),
+        );
+        logger.record(
+            DiagnosticStream::Transition,
+            LaneId(1),
+            "debug_action_status",
+            json!({"request_id":id,"status":"cast_finished_observed","terminal":true}),
+        );
+        logger.flush();
+    });
+    let actual = success(
+        home.cli()
+            .args([
+                "debug",
+                "action-submit",
+                "1",
+                "--execute",
+                "--timeout",
+                "3",
+                "--input",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap(),
+    );
+    controller.join().unwrap();
+    assert_eq!(actual["outcome"], "worker_reported");
+    assert_eq!(actual["result"]["status"], "cast_finished_observed");
+}

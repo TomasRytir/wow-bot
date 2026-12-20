@@ -3,7 +3,8 @@ use std::{env, time::Duration};
 use tokio::{net::TcpStream, sync::mpsc};
 use tracing_subscriber::EnvFilter;
 use wow_control_proto::{
-    ProxyToWorker, SupervisorCommand, SupervisorWire, WorkerEvent, WorkerWire,
+    ActionTransportResult, ProxyToWorker, SupervisorCommand, SupervisorWire, WorkerEvent,
+    WorkerWire,
     net::{read_frame, write_frame},
 };
 use wow_domain::{ActivationStage, LaneId, Mission, PauseReasons, WorkerGeneration};
@@ -228,6 +229,7 @@ async fn main() -> Result<()> {
         Result::<()>::Ok(())
     });
 
+    let mut debug_transport_enabled = false;
     while let Ok(message) = read_frame::<_, SupervisorWire>(&mut reader).await {
         match message {
             SupervisorWire::Proxy(ProxyToWorker::Observation(observation)) => {
@@ -269,15 +271,24 @@ async fn main() -> Result<()> {
             SupervisorWire::Proxy(ProxyToWorker::Shutdown) => break,
             SupervisorWire::Proxy(ProxyToWorker::ActionResult { action, result }) => {
                 tracing::info!(?action, ?result, "gameplay action transport result");
+                let accepted = matches!(result, ActionTransportResult::Accepted);
                 diagnostics.record(
                     DiagnosticStream::Network,
                     lane,
                     "action_transport_result",
                     serde_json::json!({
                         "action_id": action.get(),
-                        "accepted": matches!(result, wow_control_proto::ActionTransportResult::Accepted),
+                        "accepted": accepted,
                     }),
                 );
+                if debug_transport_enabled
+                    && lane_tx
+                        .send(LaneMessage::DebugTransportResult { action, accepted })
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
             }
             SupervisorWire::Proxy(ProxyToWorker::SessionState {
                 connected,
@@ -338,6 +349,21 @@ async fn main() -> Result<()> {
             }) if target == lane => {
                 if lane_tx
                     .send(LaneMessage::UpdatePause { set, clear })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            SupervisorWire::Command(SupervisorCommand::DebugAction {
+                lane: target,
+                request,
+            }) if target == lane => {
+                // The worker reader handles these frames in order. Start watching
+                // before the engine can send a request or its prerequisite stop.
+                debug_transport_enabled = true;
+                if lane_tx
+                    .send(LaneMessage::DebugAction(request))
                     .await
                     .is_err()
                 {
