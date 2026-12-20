@@ -20,6 +20,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     process::{Child, Command},
     sync::{Mutex, mpsc, oneshot},
+    task::JoinSet,
 };
 use tracing_subscriber::EnvFilter;
 use wow_control_proto::{
@@ -294,34 +295,41 @@ async fn main() -> Result<()> {
     let worker_shutdown = Arc::new(AtomicBool::new(false));
     let accept_worker_shutdown = worker_shutdown.clone();
     let (worker_disconnect_tx, mut worker_disconnect_rx) = mpsc::unbounded_channel();
-    let mut accept_task = tokio::spawn(async move {
-        accept_workers(
-            listener,
-            accept_routes,
-            worker_disconnect_tx,
-            accept_worker_shutdown,
-        )
-        .await
-    });
+    let (stop_accept, accept_stop) = oneshot::channel();
+    let mut accept_task = tokio::spawn(accept_workers(
+        listener,
+        accept_routes,
+        worker_disconnect_tx,
+        accept_worker_shutdown,
+        accept_stop,
+    ));
 
     let runtime_paths = config.runtime.runtime_data.resolved();
+    let transport_routes = app_paths.root.join("transports.json");
+    let launch = WorkerLaunch {
+        path: &worker_bin,
+        control: &config.runtime.control_bind,
+        maps_dir: &runtime_paths.maps,
+        transport_routes: &transport_routes,
+        runtime_tuning: &config.runtime.runtime_tuning,
+        log_dir: &app_paths.logs,
+        run_id: &run_id,
+    };
+    let mut worker_logs = JoinSet::new();
     let mut children = Vec::new();
-    for account in config.accounts.iter().filter(|a| a.enabled) {
-        children.push((
-            account.lane,
-            spawn_worker(
-                &worker_bin,
-                account.lane,
-                WorkerGeneration(1),
-                &config.runtime.control_bind,
-                &runtime_paths.maps,
-                &app_paths.root.join("transports.json"),
-                &config.runtime.runtime_tuning,
-                &app_paths.logs,
-                &run_id,
-            )
-            .await?,
-        ));
+    let lanes = config.accounts.iter().filter(|a| a.enabled).map(|a| a.lane);
+    if let Err(error) = start_workers(&mut children, lanes, |lane| {
+        spawn_worker(&launch, lane, WorkerGeneration(1), &mut worker_logs)
+    }) {
+        rollback_worker_startup(
+            &worker_shutdown,
+            stop_accept,
+            accept_task,
+            &mut children,
+            &mut worker_logs,
+        )
+        .await;
+        return Err(error);
     }
 
     let dispatch_routes = routes.clone();
@@ -420,7 +428,7 @@ async fn main() -> Result<()> {
     worker_shutdown.store(true, Ordering::Release);
     // The dispatcher may be blocked on a worker that has stopped reading.
     if let Some(task) = terminal_task {
-        task.abort();
+        let _ = cancel_task(task).await;
     }
     let mut cleanup_failed = false;
     match supervisor_tx.try_send(SupervisorCommand::Shutdown) {
@@ -432,22 +440,29 @@ async fn main() -> Result<()> {
             }
             Err(_) => {
                 tracing::warn!("command dispatcher did not stop within one second");
-                dispatcher.abort();
+                let _ = cancel_task(dispatcher).await;
             }
         },
         Err(error) => {
             tracing::warn!(%error, "could not queue supervisor shutdown");
-            dispatcher.abort();
+            let _ = cancel_task(dispatcher).await;
         }
     }
-    proxy_task.abort();
-    accept_task.abort();
-    for (lane, child) in &mut children {
-        if let Err(error) = terminate(child).await {
-            tracing::error!(%lane, %error, "worker cleanup failed");
-            cleanup_failed = true;
-        }
+    if !matches!(&stop_reason, StopReason::Proxy(_)) {
+        let _ = cancel_task(proxy_task).await;
     }
+    let _ = stop_accept.send(());
+    if !matches!(&stop_reason, StopReason::Accept(_))
+        && let Err(error) = accept_task
+            .await
+            .context("join worker accept task")
+            .and_then(|result| result)
+    {
+        tracing::error!(%error, "worker accept cleanup failed");
+        cleanup_failed = true;
+    }
+    cleanup_failed |= !reap_workers(&mut children).await;
+    worker_logs.shutdown().await;
 
     match stop_reason {
         StopReason::Proxy(result) => result.context("proxy runtime task failed")??,
@@ -719,10 +734,9 @@ fn detect_runtime_data_root(selected: &Path) -> Option<PathBuf> {
                 "dbc" | "maps" | "vmaps" | "mmaps"
             )
         })
+        && let Some(parent) = selected.parent()
     {
-        if let Some(parent) = selected.parent() {
-            candidates.push(parent.to_path_buf());
-        }
+        candidates.push(parent.to_path_buf());
     }
 
     candidates.push(selected.join("data"));
@@ -1019,20 +1033,36 @@ async fn accept_workers(
     routes: Arc<HashMap<LaneId, Arc<LaneIo>>>,
     disconnect_tx: mpsc::UnboundedSender<String>,
     shutting_down: Arc<AtomicBool>,
+    mut stop: oneshot::Receiver<()>,
 ) -> Result<()> {
-    loop {
-        let (stream, peer) = listener.accept().await?;
+    let mut sessions = JoinSet::new();
+    let result = loop {
+        let (stream, peer) = tokio::select! {
+            _ = &mut stop => break Ok(()),
+            finished = sessions.join_next(), if !sessions.is_empty() => {
+                if let Some(Err(error)) = finished {
+                    tracing::warn!(%error, "worker control task failed");
+                }
+                continue;
+            }
+            accepted = listener.accept() => match accepted {
+                Ok(connection) => connection,
+                Err(error) => break Err(error.into()),
+            },
+        };
         let routes = routes.clone();
         let disconnect_tx = disconnect_tx.clone();
         let shutting_down = shutting_down.clone();
-        tokio::spawn(async move {
-            if let Err(e) = attach_worker(stream, routes, disconnect_tx).await {
-                if should_log_worker_disconnect(shutting_down.load(Ordering::Acquire), &e) {
-                    tracing::warn!(%peer, error=%format_args!("{e:#}"), "worker control connection ended");
-                }
+        sessions.spawn(async move {
+            if let Err(e) = attach_worker(stream, routes, disconnect_tx).await
+                && should_log_worker_disconnect(shutting_down.load(Ordering::Acquire), &e)
+            {
+                tracing::warn!(%peer, error=%format_args!("{e:#}"), "worker control connection ended");
             }
         });
-    }
+    };
+    sessions.shutdown().await;
+    result
 }
 
 fn should_log_worker_disconnect(shutting_down: bool, error: &anyhow::Error) -> bool {
@@ -1147,17 +1177,31 @@ fn log_worker_event(event: WorkerEvent) {
     }
 }
 
-async fn spawn_worker(
-    path: &Path,
+struct WorkerLaunch<'a> {
+    path: &'a Path,
+    control: &'a str,
+    maps_dir: &'a Path,
+    transport_routes: &'a Path,
+    runtime_tuning: &'a wow_infra::config::runtime_data::RuntimeTuning,
+    log_dir: &'a Path,
+    run_id: &'a str,
+}
+
+fn spawn_worker(
+    launch: &WorkerLaunch<'_>,
     lane: LaneId,
     generation: WorkerGeneration,
-    control: &str,
-    maps_dir: &Path,
-    transport_routes: &Path,
-    runtime_tuning: &wow_infra::config::runtime_data::RuntimeTuning,
-    log_dir: &Path,
-    run_id: &str,
+    logs: &mut JoinSet<()>,
 ) -> Result<Child> {
+    let WorkerLaunch {
+        path,
+        control,
+        maps_dir,
+        transport_routes,
+        runtime_tuning,
+        log_dir,
+        run_id,
+    } = *launch;
     tracing::info!(%lane, worker=%path.display(), "starting worker process");
     let mut child = Command::new(path)
         .kill_on_drop(true)
@@ -1187,7 +1231,7 @@ async fn spawn_worker(
         .with_context(|| format!("start worker {}", path.display()))?;
 
     if let Some(stdout) = child.stdout.take() {
-        tokio::spawn(async move {
+        logs.spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::info!(%lane, worker_stream="stdout", message=%line, "worker log");
@@ -1195,7 +1239,7 @@ async fn spawn_worker(
         });
     }
     if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
+        logs.spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::info!(%lane, worker_stream="stderr", message=%line, "worker log");
@@ -1315,6 +1359,58 @@ async fn resolve_worker_bin(explicit: Option<PathBuf>) -> Result<PathBuf> {
     )
 }
 
+fn start_workers(
+    children: &mut Vec<(LaneId, Child)>,
+    lanes: impl IntoIterator<Item = LaneId>,
+    mut spawn: impl FnMut(LaneId) -> Result<Child>,
+) -> Result<()> {
+    for lane in lanes {
+        match spawn(lane) {
+            Ok(child) => children.push((lane, child)),
+            Err(error) => {
+                return Err(error).with_context(|| format!("start worker lane {lane}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn rollback_worker_startup(
+    shutting_down: &AtomicBool,
+    stop_accept: oneshot::Sender<()>,
+    accept_task: tokio::task::JoinHandle<Result<()>>,
+    children: &mut [(LaneId, Child)],
+    worker_logs: &mut JoinSet<()>,
+) {
+    shutting_down.store(true, Ordering::Release);
+    let _ = stop_accept.send(());
+    if let Err(error) = accept_task
+        .await
+        .context("join worker accept task")
+        .and_then(|result| result)
+    {
+        tracing::error!(%error, "worker accept cleanup after startup failure failed");
+    }
+    reap_workers(children).await;
+    worker_logs.shutdown().await;
+}
+
+async fn reap_workers(children: &mut [(LaneId, Child)]) -> bool {
+    let mut success = true;
+    for (lane, child) in children {
+        if let Err(error) = terminate(child).await {
+            tracing::error!(%lane, %error, "worker cleanup failed");
+            success = false;
+        }
+    }
+    success
+}
+
+async fn cancel_task<T>(task: tokio::task::JoinHandle<T>) -> Result<T, tokio::task::JoinError> {
+    task.abort();
+    task.await
+}
+
 async fn terminate(child: &mut Child) -> io::Result<()> {
     if child.try_wait()?.is_none() {
         tokio::time::timeout(Duration::from_secs(5), child.kill())
@@ -1379,6 +1475,59 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert!(lines.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn later_spawn_error_reaps_previously_started_worker_before_return() {
+        let mut children = Vec::new();
+        let error = start_workers(&mut children, [LaneId(1), LaneId(2)], |lane| {
+            if lane == LaneId(1) {
+                return Ok(Command::new("/bin/sleep")
+                    .arg("30")
+                    .kill_on_drop(true)
+                    .spawn()?);
+            }
+            // A directory is not executable; this is deterministic without
+            // creating a file or running a real worker.
+            Ok(Command::new("/").spawn()?)
+        })
+        .unwrap_err();
+        let (stop, stopped) = oneshot::channel();
+        let guard = Arc::new(AtomicBool::new(false));
+        let observed = guard.clone();
+        let accept = tokio::spawn(async move {
+            stopped.await?;
+            assert!(observed.load(Ordering::Acquire));
+            Ok(())
+        });
+        rollback_worker_startup(&guard, stop, accept, &mut children, &mut JoinSet::new()).await;
+        assert!(error.to_string().contains("start worker lane 2"));
+        assert!(error.downcast_ref::<io::Error>().is_some());
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].0, LaneId(1));
+        assert!(children[0].1.try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_task_is_joined_before_cleanup_returns() {
+        struct ReportDrop(Option<oneshot::Sender<()>>);
+        impl Drop for ReportDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+        let (dropped, mut observed_drop) = oneshot::channel();
+        let (started, ready) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = ReportDrop(Some(dropped));
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        assert!(cancel_task(task).await.unwrap_err().is_cancelled());
+        assert_eq!(observed_drop.try_recv(), Ok(()));
     }
 
     #[tokio::test]

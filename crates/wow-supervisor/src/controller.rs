@@ -164,8 +164,10 @@ mod tests {
 
     fn fixture() -> (Mission, Snapshot, Vec<GroundedChoice>) {
         let mission = Mission::quest(MissionId(7));
-        let mut state = AuthoritativeState::default();
-        state.revision = StateRevision(5);
+        let mut state = AuthoritativeState {
+            revision: StateRevision(5),
+            ..Default::default()
+        };
         state.session.in_world = true;
         state.session.character_guid = Some(1);
         state.position.player = Some(wow_domain::WorldPosition {
