@@ -1,0 +1,751 @@
+use anyhow::{Context, Result, bail};
+use clap::{Arg, ArgAction, ArgMatches, Command};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use wow_control_proto::{OperatorOperation as Op, OperatorRequest};
+use wow_infra::{
+    config::data_dir::AppPaths,
+    logging::structured::{DiagnosticStream, diagnostic_snapshot_path},
+};
+mod events;
+mod replay;
+
+const GROUPS: &[(&str, &str)] = &[
+    ("bot", "list status snapshot pause resume auto manual"),
+    ("events", "query tail wait count export"),
+    ("debug", "errors timeline bundle capture explain"),
+    (
+        "navigation",
+        "status route waypoints geometry history export replay",
+    ),
+    ("movement", "progress history stuck"),
+    ("metrics", "summary counters watch"),
+    ("world", "state nearby"),
+    (
+        "character",
+        "status position inventory equipment spells talents skills buffs cooldowns",
+    ),
+    ("quest", "list progress available start"),
+    ("mission", "current history explain cancel"),
+    ("decision", "current history rejected explain"),
+    ("combat", "status history"),
+    ("config", "effective validate diff"),
+    ("replay", "run compare verify"),
+    ("test", "assert"),
+];
+const SIMPLE: &[&str] = &[
+    "status",
+    "health",
+    "doctor",
+    "why",
+    "schema",
+    "capabilities",
+    "version",
+];
+fn cli() -> Command {
+    let mut app = Command::new("wowctl")
+        .about("Local WoW Bot diagnostics. Use --home for detached or historical runs.")
+        .subcommand_required(true);
+    for (group, ops) in GROUPS {
+        let mut cmd = Command::new(*group).subcommand_required(true);
+        for op in ops.split_whitespace() {
+            cmd = cmd.subcommand(Command::new(op).arg(Arg::new("selector")))
+        }
+        app = app.subcommand(cmd);
+    }
+    for s in SIMPLE {
+        app = app.subcommand(Command::new(*s).arg(Arg::new("selector")))
+    }
+    for (name, hint) in [
+        ("home", "Bot data root"),
+        ("bot", "Live alias or numeric lane"),
+        ("lane", "Numeric lane for offline use"),
+        ("run", "Historical run ID"),
+        (
+            "type",
+            "Exact record_type (for example movement_step_rejected)",
+        ),
+        ("category", "Comma-separated stream directories"),
+        (
+            "level",
+            "Comma-separated warning,error; inferred from structured evidence",
+        ),
+        ("include", "Comma-separated snapshot sections"),
+        ("since", "History window in seconds"),
+        ("limit", "Maximum rows (1..10000)"),
+        ("timeout", "Wait limit in seconds"),
+        ("output", "New output file or bundle directory"),
+        ("input", "JSON replay or baseline file"),
+        ("candidate", "Candidate JSON file"),
+        ("data-root", "AzerothCore data root for route replay"),
+        ("fields", "Comma-separated dotted JSON paths"),
+        ("config", "TOML input"),
+        ("expect", "Expected JSON value for test assert"),
+        ("format", "json, svg or geojson"),
+    ] {
+        app = app.arg(Arg::new(name).long(name).global(true).help(hint));
+    }
+    for flag in ["json", "jsonl", "follow", "offline", "dry-run"] {
+        app = app.arg(
+            Arg::new(flag)
+                .long(flag)
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
+    }
+    app
+}
+fn val<'a>(m: &'a ArgMatches, k: &str) -> Option<&'a str> {
+    m.get_one::<String>(k).map(String::as_str)
+}
+fn need<'a>(m: &'a ArgMatches, k: &str) -> Result<&'a str> {
+    val(m, k).with_context(|| format!("missing --{k}"))
+}
+fn seconds(m: &ArgMatches, k: &str, default: u64) -> Result<u64> {
+    let n = val(m, k)
+        .map(|s| s.trim_end_matches('s').parse::<u64>())
+        .transpose()?
+        .unwrap_or(default);
+    anyhow::ensure!(n <= 86400, "time exceeds 86400 seconds");
+    Ok(n)
+}
+fn now() -> u64 {
+    wow_domain::time::Millis::wall_clock_now().0
+}
+#[cfg(unix)]
+fn request(root: &Path, operation: Op, selector: Option<&str>) -> Result<Value> {
+    use std::os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream,
+    };
+    let path = root.join("state/operator/ctl");
+    wow_infra::security::paths::reject_symlink_path(&path)?;
+    let directory =
+        fs::metadata(path.parent().expect("socket directory")).context("supervisor_unavailable")?;
+    let socket = fs::symlink_metadata(&path).context("supervisor_unavailable")?;
+    let owner = fs::metadata(root)?.uid();
+    anyhow::ensure!(
+        socket.file_type().is_socket()
+            && directory.mode() & 0o077 == 0
+            && socket.uid() == owner
+            && directory.uid() == owner,
+        "unsafe_operator_endpoint"
+    );
+    let mut conn = UnixStream::connect(path).context("supervisor_unavailable")?;
+    conn.set_read_timeout(Some(Duration::from_secs(5)))?;
+    conn.set_write_timeout(Some(Duration::from_secs(3)))?;
+    conn.write_all(&serde_json::to_vec(&OperatorRequest {
+        version: 1,
+        operation,
+        selector: selector.map(str::to_owned),
+    })?)?;
+    conn.shutdown(std::net::Shutdown::Write)?;
+    let reply: Value = serde_json::from_reader(conn.take(1024 * 1024))?;
+    if let Some(e) = reply.get("error") {
+        bail!("{}", e.as_str().unwrap_or("invalid_operator_reply"))
+    }
+    Ok(reply)
+}
+#[cfg(not(unix))]
+fn request(_: &Path, _: Op, _: Option<&str>) -> Result<Value> {
+    bail!("local controls require Unix")
+}
+fn read_json(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_reader(
+        fs::File::open(path)?.take(16 * 1024 * 1024),
+    )?)
+}
+fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)?;
+    Ok(())
+}
+fn emit(m: &ArgMatches, v: &Value) -> Result<()> {
+    let data = if let Some(fields) = val(m, "fields") {
+        let mut out = json!({});
+        for path in fields.split(',') {
+            out[path] = field(v, path)?.clone()
+        }
+        out
+    } else if let Some(sections) = val(m, "include") {
+        let mut out = json!({});
+        for section in sections.split(',') {
+            out[section] = v.get(section).context("field_unavailable")?.clone();
+        }
+        for name in [
+            "format_version",
+            "lane",
+            "run_id",
+            "unix_ms",
+            "age_ms",
+            "offline",
+            "stale",
+        ] {
+            if let Some(value) = v.get(name) {
+                out[name] = value.clone();
+            }
+        }
+        out
+    } else {
+        v.clone()
+    };
+    let mut data = data;
+    if let Some(object) = data.as_object_mut() {
+        object.entry("format_version").or_insert(json!(1));
+        object
+            .entry("cli_version")
+            .or_insert(json!(env!("CARGO_PKG_VERSION")));
+    }
+    let mut stdout = std::io::stdout().lock();
+    if m.get_flag("json") || m.get_flag("jsonl") {
+        serde_json::to_writer(&mut stdout, &data)?
+    } else {
+        serde_json::to_writer_pretty(&mut stdout, &data)?
+    }
+    writeln!(stdout)?;
+    Ok(())
+}
+fn field<'a>(v: &'a Value, path: &str) -> Result<&'a Value> {
+    path.split('.')
+        .try_fold(v, |v, k| v.get(k).context("field_unavailable"))
+}
+fn main() {
+    let m = cli().get_matches();
+    if let Err(e) = execute(&m) {
+        let reason = e.to_string();
+        let code = match reason.as_str() {
+            "invalid_arguments" | "unknown_schema" => 2,
+            "timeout" => 5,
+            "supervisor_unavailable" | "unsafe_operator_endpoint" => 3,
+            "unknown_lane" | "ambiguous_lane" | "character_unavailable" => 4,
+            "snapshot_unavailable" | "field_unavailable" => 6,
+            "command_rejected" | "dispatch_unavailable" => 7,
+            "assertion_failed" => 9,
+            _ => 1,
+        };
+        eprintln!(
+            "{}",
+            json!({"ok":false,"format_version":1,"error":{"code":reason,"message":reason},"exit_code":code})
+        );
+        std::process::exit(code)
+    }
+}
+
+fn schemas(selector: Option<&str>) -> Result<Value> {
+    let topic = selector.unwrap_or("event");
+    let fields = match topic {
+        "event" => &[
+            "format_version",
+            "unix_ms",
+            "run_id",
+            "sequence",
+            "lane",
+            "record_type",
+            "stream",
+        ][..],
+        "movement_step_rejected" | "navigation.step_rejected" => &[
+            "work_id",
+            "movement_id",
+            "locomotion",
+            "reason",
+            "attempt",
+            "from",
+            "destination",
+            "maximum_step",
+            "acceptable_range",
+            "use_3d_arrival",
+            "geometry",
+            "route",
+        ][..],
+        "bot.snapshot" => &[
+            "format_version",
+            "lane",
+            "run_id",
+            "unix_ms",
+            "age_ms",
+            "stale",
+            "offline",
+            "character",
+            "world",
+            "position",
+            "quest",
+            "combat",
+            "mission",
+            "decision",
+            "navigation",
+            "pause",
+            "in_world",
+            "dropped_records",
+        ][..],
+        _ => bail!("unknown_schema"),
+    };
+    Ok(json!({"format_version":1,"topic":topic,"fields":fields,
+        "notes":"Historical records may omit fields. Null means unavailable.",
+        "event_sequence_scope":"run, lane and stream","time_unit":"milliseconds UTC"}))
+}
+
+fn read_snapshot(paths: &AppPaths, lane: u64) -> Result<Value> {
+    let path = diagnostic_snapshot_path(&paths.logs, wow_domain::LaneId(lane));
+    let snapshot = read_json(&path)?;
+    anyhow::ensure!(
+        snapshot["format_version"] == 1
+            && snapshot["lane"] == lane
+            && snapshot["run_id"].as_str().is_some()
+            && snapshot["unix_ms"].as_u64().is_some(),
+        "snapshot_unavailable"
+    );
+    Ok(snapshot)
+}
+
+fn snapshot_age(ts: &Value) -> Option<u64> {
+    now().checked_sub(ts.as_u64()?)
+}
+
+fn create_bundle_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        wow_infra::security::paths::reject_symlink_path(path)?;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    Ok(())
+}
+
+fn execute(m: &ArgMatches) -> Result<()> {
+    let (group, g) = m.subcommand().unwrap();
+    let (op, args) = g.subcommand().unwrap_or(("", g));
+    let selector = val(args, "selector").or(val(m, "bot")).or(val(m, "lane"));
+    let offline = m.get_flag("offline") || val(m, "run").is_some();
+    anyhow::ensure!(
+        !(m.get_flag("json") && m.get_flag("jsonl"))
+            && !(val(m, "fields").is_some() && val(m, "include").is_some())
+            && (val(m, "include").is_none() || (group, op) == ("bot", "snapshot")),
+        "invalid_arguments"
+    );
+    if group == "version" {
+        return emit(
+            m,
+            &json!({"version":env!("CARGO_PKG_VERSION"),"protocol":1}),
+        );
+    }
+    if group == "capabilities" {
+        return emit(
+            m,
+            &json!({
+                "format_version":1,"build":env!("CARGO_PKG_VERSION"),
+                "commands":GROUPS,"top_level":SIMPLE,"local_ipc":cfg!(unix),
+                "schemas":["event","movement_step_rejected","bot.snapshot"],
+                "controls":["pause","resume","auto","manual","quest start","mission cancel"],
+                "not_supported":["start worker","stop worker","edit runtime configuration",
+                    "complete policy candidate traces","automatic flight recorder","full runtime replay"]
+            }),
+        );
+    }
+    if group == "schema" {
+        return emit(m, &schemas(selector)?);
+    }
+    if group == "replay" || (group == "navigation" && op == "replay") {
+        return replay::run(m, op);
+    }
+    let paths = match val(m, "home") {
+        Some(p) => AppPaths::from_root(p),
+        None => AppPaths::discover().map_err(anyhow::Error::msg)?,
+    };
+    if group == "config" && matches!(op, "validate" | "diff") {
+        anyhow::ensure!(op != "diff" || !offline, "invalid_arguments");
+        let (cfg, ignored) = wow_infra::config::source::load_toml_with_notices(need(m, "config")?)
+            .context("invalid TOML configuration or roster")?;
+        let tuning = json!(cfg.runtime.runtime_tuning);
+        if op == "validate" {
+            return emit(
+                m,
+                &json!({"valid":true,"format_version":1,"tuning":tuning,"ignored_runtime_tuning":ignored}),
+            );
+        }
+        let live = request(&paths.root, Op::Status, None)?;
+        return emit(
+            m,
+            &json!({"format_version":1,"matches":live["config"]["tuning"]==tuning,
+                "live":live["config"]["tuning"],"file":tuning,"ignored_runtime_tuning":ignored}),
+        );
+    }
+    let action = match (group, op) {
+        ("bot", "pause") => Some(Op::Pause),
+        ("bot", "resume") => Some(Op::Resume),
+        ("bot", "auto") => Some(Op::Auto),
+        ("bot", "manual") => Some(Op::Manual),
+        ("quest", "start") => Some(Op::Quest),
+        ("mission", "cancel") => Some(Op::Clear),
+        _ => None,
+    };
+    if let Some(action) = action {
+        anyhow::ensure!(
+            !offline && selector.is_some() && val(m, "fields").is_none(),
+            "invalid_arguments"
+        );
+        if m.get_flag("dry-run") {
+            return emit(
+                m,
+                &json!({"dry_run":true,"operation":action,"lane":request(&paths.root,Op::Status,selector)?["lane"]}),
+            );
+        }
+        return emit(m, &request(&paths.root, action, selector)?);
+    }
+    anyhow::ensure!(!m.get_flag("dry-run"), "invalid_arguments");
+    let status = if offline {
+        Value::Null
+    } else {
+        request(&paths.root, Op::Status, selector)?
+    };
+    if group == "config" {
+        return emit(
+            m,
+            status
+                .get("config")
+                .context("live configuration required")?,
+        );
+    }
+    let read_snapshot = |lane: u64| read_snapshot(&paths, lane);
+    if matches!(group, "status" | "health" | "doctor") || (group == "bot" && op == "list") {
+        let mut lanes = Vec::new();
+        for id in status["lanes"]
+            .as_array()
+            .context("live supervisor required")?
+        {
+            if selector.is_some() && status["lane"] != *id {
+                continue;
+            }
+            let snap = read_snapshot(id.as_u64().context("invalid lane")?)
+                .ok()
+                .filter(|s| s["run_id"] == status["run_id"])
+                .unwrap_or_default();
+            let age = snapshot_age(&snap["unix_ms"]);
+            lanes.push(json!({"lane":id,"age_ms":age,"stale":age.is_none_or(|a|a>2000),"last_in_world":snap["in_world"],"dropped_records":snap["dropped_records"],"pause":snap["pause"],"activation":snap["activation"]}));
+        }
+        return emit(
+            m,
+            &json!({"run_id":status["run_id"],"pid":status["pid"],"lanes":lanes}),
+        );
+    }
+    let lane = if offline {
+        selector
+            .context("offline queries require --lane")?
+            .parse()?
+    } else {
+        status["lane"].as_u64().context("select --bot or --lane")?
+    };
+    let run = val(m, "run").or(status["run_id"].as_str());
+    let mut snap = read_snapshot(lane)
+        .ok()
+        .filter(|v| run.is_none_or(|id| v["run_id"] == id))
+        .unwrap_or_default();
+    if !snap.is_null() {
+        let age = snapshot_age(&snap["unix_ms"]);
+        snap["age_ms"] = json!(age);
+        snap["offline"] = json!(offline);
+        snap["stale"] = json!(offline || age.is_none_or(|age| age > 2000));
+    }
+    let view = match (group, op) {
+        ("bot", "snapshot") => Some(""),
+        ("bot", "status") => Some(""),
+        ("navigation", "status") => Some("navigation"),
+        ("navigation", "geometry") => Some("navigation.geometry"),
+        ("navigation", "route") => Some("navigation.route"),
+        ("navigation", "waypoints") => Some("navigation.route.waypoints"),
+        ("character", "status") => Some("character"),
+        ("character", "position") => Some("position"),
+        ("character", _) => Some(op),
+        ("mission", "current") => Some("mission"),
+        ("decision", "current") => Some("decision"),
+        ("combat", "status") => Some("combat"),
+        ("quest", "available") => Some("quest.available"),
+        ("quest", _) => Some("quest"),
+        ("world", "nearby") => Some("world.nearby"),
+        ("world", _) => Some("world"),
+        ("test", _) => Some(""),
+        _ => None,
+    };
+    if let Some(key) = view {
+        if snap.is_null() {
+            bail!("snapshot_unavailable")
+        }
+        if group == "test" {
+            let expected: Value = serde_json::from_str(need(m, "expect")?)?;
+            for (key, value) in expected.as_object().context("expected object required")? {
+                if field(&snap, key)? != value {
+                    bail!("assertion_failed")
+                }
+            }
+            return emit(m, &json!({"passed":true,"age_ms":snap["age_ms"]}));
+        }
+        if (group, op) == ("bot", "status") {
+            return emit(
+                m,
+                &json!({"format_version":1,"lane":lane,"run_id":snap["run_id"],
+                "unix_ms":snap["unix_ms"],"stale":snap["stale"],"age_ms":snap["age_ms"],
+                "offline":snap["offline"],"in_world":snap["in_world"],"pause":snap["pause"],
+                "activation":snap["activation"],"dropped_records":snap["dropped_records"]}),
+            );
+        }
+        if key.is_empty() {
+            return emit(m, &snap);
+        }
+        let root = if group == "character" && key == op && op != "position" {
+            &snap["character"]
+        } else {
+            &snap
+        };
+        return emit(
+            m,
+            &json!({"lane":lane,"run_id":snap["run_id"],"unix_ms":snap["unix_ms"],"stale":snap["stale"],"data":field(root,key)?}),
+        );
+    }
+    let mut history = events::History::default();
+    let limit = val(m, "limit").unwrap_or("200").parse::<usize>()?;
+    anyhow::ensure!((1..=10000).contains(&limit), "invalid limit");
+    let timeout = seconds(m, "timeout", if op == "wait" { 30 } else { 0 })?;
+    let start = Instant::now();
+    let since = if val(m, "since").is_some() {
+        now().saturating_sub(seconds(m, "since", 0)? * 1000)
+    } else if op == "wait" {
+        now()
+    } else {
+        0
+    };
+    if let Some(categories) = val(m, "category") {
+        anyhow::ensure!(
+            categories
+                .split(',')
+                .all(|category| DiagnosticStream::WORKER
+                    .into_iter()
+                    .chain(DiagnosticStream::PROXY)
+                    .any(|stream| stream.directory() == category)),
+            "invalid_arguments"
+        );
+    }
+    if let Some(levels) = val(m, "level") {
+        anyhow::ensure!(
+            levels
+                .split(',')
+                .all(|level| matches!(level, "warning" | "error")),
+            "invalid_arguments"
+        );
+    }
+    let kind_filter = val(m, "type").map(|name| match name {
+        "navigation.step_rejected" | "movement.step_rejected" => "movement_step_rejected",
+        "navigation.route_rejected" => "movement_route_rejected",
+        name => name,
+    });
+    let mut initial = true;
+    let mut selected_run = run.map(String::from);
+    let follow = m.get_flag("follow") || matches!(op, "tail" | "wait" | "watch" | "capture");
+    if op == "wait" {
+        anyhow::ensure!(kind_filter.is_some() && timeout > 0, "invalid_arguments");
+    }
+    if matches!(
+        (group, op),
+        ("debug", "bundle" | "capture") | ("events", "export") | ("navigation", "export")
+    ) {
+        anyhow::ensure!(val(m, "fields").is_none(), "invalid_arguments");
+        need(m, "output")?;
+    }
+    let mut rows = Vec::new();
+    let mut previous_quality = history.quality();
+    loop {
+        let mut batch = history.read(&paths.logs, lane, selected_run.as_deref())?;
+        if selected_run.is_none() {
+            selected_run = batch
+                .last()
+                .and_then(|v| v["run_id"].as_str())
+                .map(String::from);
+        }
+        batch.retain(|v| {
+            let t = v["record_type"].as_str().unwrap_or_default();
+            let stream = v["stream"].as_str().unwrap_or_default();
+            v["run_id"].as_str() == selected_run.as_deref()
+                && v["unix_ms"].as_u64().is_some_and(|ts| ts >= since)
+                && kind_filter.is_none_or(|name| name == t)
+                && val(m, "level").is_none_or(|levels| {
+                    let level = events::level(v);
+                    levels.split(',').any(|requested| Some(requested) == level)
+                })
+                && val(m, "category").is_none_or(|c| c.split(',').any(|name| name == stream))
+                && match (group, op) {
+                    ("debug", "errors") | ("decision", "rejected") => events::failure(v),
+                    ("navigation", _) => stream == "navigation",
+                    ("movement", _) => stream.contains("movement") || stream == "navigation",
+                    ("mission", "history") => t.contains("mission") || t.contains("scheduler"),
+                    ("decision", "history") => stream == "transitions",
+                    ("combat", "history") => t.contains("combat") || t.contains("action"),
+                    _ => true,
+                }
+        });
+        if op == "wait" {
+            if let Some(event) = batch.first() {
+                return emit(m, event);
+            }
+        } else if op == "tail" || (follow && op == "query") {
+            let skipped = if initial {
+                batch.len().saturating_sub(limit)
+            } else {
+                0
+            };
+            history.truncated |= skipped > 0;
+            let quality = history.quality();
+            if quality != previous_quality {
+                eprintln!(
+                    "{}",
+                    json!({"format_version":1,"type":"diagnostic_quality","quality":quality})
+                );
+                previous_quality = quality;
+            }
+            for event in batch.iter().skip(skipped) {
+                emit(m, event)?
+            }
+        } else {
+            if !batch.is_empty() {
+                rows.extend(batch);
+                history.truncated |= trim_history(&mut rows, limit, HISTORY_OUTPUT_BUDGET)?;
+            }
+            let stats = events::summary(&rows);
+            let active_movement = snap["navigation"]["movement"]["id"].as_u64();
+            let quality = history.quality();
+            match (group, op) {
+                ("debug", "bundle" | "capture")
+                    if op == "bundle"
+                        || start.elapsed()
+                            >= Duration::from_secs(if timeout == 0 { 30 } else { timeout }) =>
+                {
+                    let path = Path::new(need(m, "output")?);
+                    create_bundle_dir(path)?;
+                    let projected: Vec<_> = rows.iter().map(events::shareable_record).collect();
+                    for (file, data) in [
+                        (
+                            "manifest.json",
+                            json!({"format_version":1,"build":env!("CARGO_PKG_VERSION"),
+                            "projection":"metadata_only","records":rows.len()}),
+                        ),
+                        ("summary.json", events::shareable_summary(&rows)),
+                        ("quality.json", quality),
+                    ] {
+                        save(&path.join(file), &serde_json::to_vec_pretty(&data)?)?;
+                    }
+                    save(&path.join("events.jsonl"), &lines(&projected)?)?;
+                    return emit(m, &json!({"saved":true,"records":rows.len()}));
+                }
+                ("debug", "capture") => {}
+                ("navigation", "export") => return replay::export(m, &rows),
+                ("events", "export") => {
+                    save(Path::new(need(m, "output")?), &lines(&rows)?)?;
+                    return emit(m, &json!({"records":rows.len()}));
+                }
+                ("movement", "progress" | "stuck") => emit(
+                    m,
+                    &json!({"metrics":stats,"quality":quality,"run_id":selected_run,
+                        "navigation":events::navigation_evidence(&rows,active_movement)}),
+                )?,
+                ("metrics", _) | ("events", "count") => emit(
+                    m,
+                    &json!({"metrics":stats,"quality":quality,"run_id":selected_run}),
+                )?,
+                ("why", _) | (_, "explain") => {
+                    return emit(
+                        m,
+                        &json!({"mission":snap["mission"],"decision":snap["decision"],"in_world":snap["in_world"],"stale":snap["stale"],"pause":snap["pause"],"movement":snap["navigation"]["movement"],"evidence":stats,"quality":quality,"navigation":events::navigation_evidence(&rows,active_movement),
+                        "confidence":if snap.is_null() && rows.is_empty() { "insufficient_evidence" } else { "recorded_evidence_only" }}),
+                    );
+                }
+                _ => {
+                    if m.get_flag("jsonl") {
+                        eprintln!(
+                            "{}",
+                            json!({"format_version":1,"type":"diagnostic_quality","quality":quality})
+                        );
+                        for e in &rows {
+                            emit(m, e)?
+                        }
+                    } else {
+                        emit(m, &json!({"events":rows,"quality":quality}))?
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if !follow {
+            return Ok(());
+        }
+        if timeout > 0 && start.elapsed() >= Duration::from_secs(timeout) {
+            if op == "wait" {
+                bail!("timeout")
+            }
+            return Ok(());
+        }
+        initial = false;
+        std::thread::sleep(Duration::from_millis(if op == "watch" {
+            1000
+        } else {
+            100
+        }));
+    }
+}
+const HISTORY_OUTPUT_BUDGET: usize = 8 * 1024 * 1024;
+
+/// Keep the most recent complete records. The byte limit is on serialized
+/// records (including the newline), independently of the row count limit.
+fn trim_history(rows: &mut Vec<Value>, max_rows: usize, max_bytes: usize) -> Result<bool> {
+    let mut size = 0usize;
+    let mut keep = 0usize;
+    let mut scratch = Vec::new();
+    for row in rows.iter().rev().take(max_rows) {
+        scratch.clear();
+        serde_json::to_writer(&mut scratch, row)?;
+        size = size.saturating_add(scratch.len() + 1);
+        if size > max_bytes {
+            break;
+        }
+        keep += 1;
+    }
+    let remove = rows.len() - keep;
+    rows.drain(..remove);
+    Ok(remove != 0)
+}
+
+fn lines(rows: &[Value]) -> Result<Vec<u8>> {
+    let mut bytes = vec![];
+    for row in rows {
+        serde_json::to_writer(&mut bytes, row)?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_budget_keeps_only_complete_recent_rows() {
+        let mut rows = vec![json!("too much"), json!(1), json!(2)];
+        assert!(trim_history(&mut rows, 3, 4).unwrap());
+        assert_eq!(rows, vec![json!(1), json!(2)]);
+        assert!(trim_history(&mut rows, 1, 4).unwrap());
+        assert_eq!(rows, vec![json!(2)]);
+        assert!(!trim_history(&mut rows, 1, 4).unwrap());
+    }
+}

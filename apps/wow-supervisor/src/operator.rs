@@ -1,0 +1,422 @@
+//! Owner-only local control. Slow clients do not block other clients or dispatch.
+use super::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    task::JoinSet,
+    time::timeout,
+};
+use wow_control_proto::{OperatorOperation as Op, OperatorRequest};
+use wow_domain::PauseReasons;
+
+const PROTOCOL_VERSION: u8 = 1;
+const MAX_CLIENTS: usize = 16;
+const MAX_REQUEST_BYTES: usize = 4096;
+const READ_DEADLINE: Duration = Duration::from_secs(2);
+const ACK_DEADLINE: Duration = Duration::from_secs(1);
+const WRITE_DEADLINE: Duration = Duration::from_secs(1);
+
+struct Operator {
+    lanes: Vec<(LaneId, String)>,
+    routes: Vec<TerminalRoute>,
+    tx: mpsc::Sender<SupervisorCommand>,
+    status: Value,
+}
+
+impl Operator {
+    async fn handle(&self, request: OperatorRequest) -> Value {
+        if request.version != PROTOCOL_VERSION {
+            return json!({"error":"unsupported_version"});
+        }
+        let Some(key) = request.selector else {
+            return if matches!(request.operation, Op::Status) {
+                self.status.clone()
+            } else {
+                json!({"error":"selector_required"})
+            };
+        };
+        let mut matches = self.lanes.iter().filter(|(lane, bot)| {
+            if let Ok(number) = key.parse::<u64>() {
+                lane.get() == number
+            } else {
+                !key.is_empty() && bot.eq_ignore_ascii_case(&key)
+            }
+        });
+        let Some((lane, _)) = matches.next() else {
+            return json!({"error":"unknown_lane"});
+        };
+        if matches.next().is_some() {
+            return json!({"error":"ambiguous_lane"});
+        }
+        let lane = *lane;
+        match request.operation {
+            Op::Status => {
+                let mut result = self.status.clone();
+                result["lane"] = json!(lane);
+                result
+            }
+            Op::Pause | Op::Resume => {
+                let (set, clear) = if matches!(request.operation, Op::Pause) {
+                    (PauseReasons::OPERATOR, PauseReasons::empty())
+                } else {
+                    (PauseReasons::empty(), PauseReasons::OPERATOR)
+                };
+                if self
+                    .tx
+                    .try_send(SupervisorCommand::UpdatePause { lane, set, clear })
+                    .is_err()
+                {
+                    return json!({"error":"dispatch_unavailable"});
+                }
+                json!({"queued":true,"lane":lane})
+            }
+            Op::Auto => self.terminal(lane, ".bot on").await,
+            Op::Manual => self.terminal(lane, ".bot off").await,
+            Op::Quest => self.terminal(lane, ".bot quest").await,
+            Op::Clear => self.terminal(lane, ".bot clear").await,
+        }
+    }
+
+    async fn terminal(&self, lane: LaneId, text: &'static str) -> Value {
+        let Some(route) = self.routes.iter().find(|r| r.lane == lane) else {
+            return json!({"error":"character_unavailable"});
+        };
+        let (reply, response) = oneshot::channel();
+        if route
+            .sender
+            .try_send(TerminalBotCommand {
+                text: text.into(),
+                reply,
+            })
+            .is_err()
+        {
+            return json!({"error":"dispatch_unavailable"});
+        }
+        match timeout(ACK_DEADLINE, response).await {
+            Ok(Ok(Ok(_))) => json!({"queued":true,"outcome":"accepted","lane":lane}),
+            Ok(Ok(Err(_))) => json!({"error":"command_rejected","lane":lane}),
+            // A dropped or delayed reply does not cancel a command already in the queue.
+            Ok(Err(_)) | Err(_) => json!({"queued":true,"outcome":"unknown","lane":lane}),
+        }
+    }
+
+    async fn serve(&self, mut stream: UnixStream, owner: u32) -> io::Result<()> {
+        if stream.peer_cred()?.uid() != owner {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        let read = timeout(
+            READ_DEADLINE,
+            (&mut stream)
+                .take((MAX_REQUEST_BYTES + 1) as u64)
+                .read_to_end(&mut buf),
+        )
+        .await;
+        let mut reply = match read {
+            Err(_) => json!({"error":"timeout"}),
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(_)) if buf.len() > MAX_REQUEST_BYTES => json!({"error":"invalid_request"}),
+            Ok(Ok(_)) => match serde_json::from_slice(&buf) {
+                Ok(request) => self.handle(request).await,
+                Err(_) => json!({"error":"invalid_request"}),
+            },
+        };
+        reply["version"] = json!(PROTOCOL_VERSION);
+        timeout(
+            WRITE_DEADLINE,
+            stream.write_all(reply.to_string().as_bytes()),
+        )
+        .await??;
+        Ok(())
+    }
+}
+
+pub struct Endpoint {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.task.abort();
+        remove_own_socket(&self.path, self.device, self.inode);
+    }
+}
+
+fn remove_own_socket(path: &Path, device: u64, inode: u64) {
+    if fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_socket() && meta.dev() == device && meta.ino() == inode
+    }) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn listen(
+    state: &Path,
+    run: &str,
+    config: &AppConfig,
+    routes: &HashMap<String, Vec<TerminalRoute>>,
+    tx: mpsc::Sender<SupervisorCommand>,
+) -> io::Result<Endpoint> {
+    let dir = state.join("operator");
+    wow_infra::security::paths::reject_symlink_path(&dir)?;
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("operator directory must be private"));
+    }
+    let path = dir.join("ctl");
+    // Never remove an existing path: a failed connection is not proof that
+    // another supervisor does not own or is not still starting the endpoint.
+    let listener = UnixListener::bind(&path).map_err(|e| {
+        if e.kind() == io::ErrorKind::AddrInUse {
+            io::Error::new(
+                e.kind(),
+                "operator path is in use; remove a stale socket only with all supervisors stopped",
+            )
+        } else {
+            e
+        }
+    })?;
+    let socket = path.symlink_metadata()?;
+    let (device, inode, owner) = (socket.dev(), socket.ino(), socket.uid());
+    if !socket.file_type().is_socket() || owner != meta.uid() {
+        remove_own_socket(&path, device, inode);
+        return Err(io::Error::other("operator directory owner mismatch"));
+    }
+    if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+        remove_own_socket(&path, device, inode);
+        return Err(error);
+    }
+
+    let lanes = config
+        .accounts
+        .iter()
+        .filter(|a| a.enabled)
+        .map(|a| (a.lane, a.bot_id.clone()))
+        .collect::<Vec<_>>();
+    let status = json!({"version":PROTOCOL_VERSION,"run_id":run,"pid":std::process::id(),"lanes":lanes.iter().map(|l|l.0).collect::<Vec<_>>(),
+        "config":{"worker_queue":config.runtime.worker_queue,"handshake_timeout_ms":config.runtime.handshake_timeout_ms,"tuning":config.runtime.runtime_tuning}});
+    let op = Arc::new(Operator {
+        lanes,
+        status,
+        routes: routes.values().flatten().cloned().collect(),
+        tx,
+    });
+    let task = tokio::spawn(async move {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                accept = listener.accept(), if clients.len() < MAX_CLIENTS => {
+                    match accept {
+                        Ok((stream, _)) => {
+                            let op = Arc::clone(&op);
+                            clients.spawn(async move { let _ = op.serve(stream, owner).await; });
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "operator listener failed");
+                            break;
+                        }
+                    }
+                }
+                _ = clients.join_next(), if !clients.is_empty() => {}
+            }
+        }
+    });
+    Ok(Endpoint {
+        path,
+        device,
+        inode,
+        task,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestRoot(PathBuf);
+
+    impl TestRoot {
+        fn new() -> Self {
+            // Keep socket names within sockaddr_un on macOS, with no /tmp symlink.
+            let root = fs::canonicalize("/tmp").unwrap().join(format!(
+                "wowctl-{}-{}",
+                std::process::id(),
+                NEXT_ROOT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn config() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.accounts.push(
+            serde_json::from_value(json!({
+                "lane":2,"account":1,"account_name":"synthetic","bot_id":"sample",
+                "password":"never-export","character":"test"
+            }))
+            .unwrap(),
+        );
+        config
+    }
+
+    async fn raw(path: &Path, bytes: &[u8]) -> Value {
+        let mut client = UnixStream::connect(path).await.unwrap();
+        client.write_all(bytes).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut data = String::new();
+        client.read_to_string(&mut data).await.unwrap();
+        assert!(!data.contains("never-export"));
+        assert!(!data.contains("synthetic"));
+        serde_json::from_str(&data).unwrap()
+    }
+
+    async fn send(path: &Path, operation: Op, selector: &str) -> Value {
+        raw(
+            path,
+            &serde_json::to_vec(&OperatorRequest {
+                version: PROTOCOL_VERSION,
+                operation,
+                selector: Some(selector.into()),
+            })
+            .unwrap(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn control_socket_resolves_aliases_and_only_toggles_operator_pause() {
+        let root = TestRoot::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx).unwrap();
+        assert_eq!(send(&server.path, Op::Status, "SAMPLE").await["lane"], 2);
+        assert_eq!(
+            send(&server.path, Op::Pause, "synthetic").await["error"],
+            "unknown_lane"
+        );
+        assert_eq!(send(&server.path, Op::Pause, "2").await["queued"], true);
+        assert!(
+            matches!(rx.try_recv(), Ok(SupervisorCommand::UpdatePause {lane: LaneId(2), set, clear}) if set == PauseReasons::OPERATOR && clear.is_empty())
+        );
+        assert_eq!(
+            send(&server.path, Op::Resume, "sample").await["queued"],
+            true
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(SupervisorCommand::UpdatePause {lane: LaneId(2), set, clear}) if set.is_empty() && clear == PauseReasons::OPERATOR)
+        );
+        let path = server.path.clone();
+        drop(server);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn idle_client_does_not_block_status_or_oversized_request_rejection() {
+        let root = TestRoot::new();
+        let (tx, _) = mpsc::channel(4);
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx).unwrap();
+        let _idle = UnixStream::connect(&server.path).await.unwrap();
+        let status = timeout(
+            Duration::from_secs(1),
+            send(&server.path, Op::Status, "sample"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["run_id"], "test-run");
+        assert_eq!(
+            raw(&server.path, &vec![b' '; MAX_REQUEST_BYTES + 1]).await["error"],
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_terminal_command_without_acknowledgement_is_not_rejected() {
+        let root = TestRoot::new();
+        let (tx, _) = mpsc::channel(4);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let routes = HashMap::from([(
+            "test".into(),
+            vec![TerminalRoute {
+                character: "test".into(),
+                lane: LaneId(2),
+                sender,
+            }],
+        )]);
+        let server = listen(&root.0, "test-run", &config(), &routes, tx).unwrap();
+        let (reply, ()) = tokio::join!(send(&server.path, Op::Auto, "sample"), async {
+            let command = receiver.recv().await.unwrap();
+            assert_eq!(command.text, ".bot on");
+            drop(command.reply);
+        });
+        assert_eq!(reply["queued"], true);
+        assert_eq!(reply["outcome"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn rejects_public_or_redirected_operator_directory() {
+        let root = TestRoot::new();
+        let (tx, _) = mpsc::channel(4);
+        let dir = root.0.join("operator");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx.clone()).is_err());
+        fs::remove_dir(&dir).unwrap();
+
+        let private = root.0.join("private");
+        fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        std::os::unix::fs::symlink(&private, &dir).unwrap();
+        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx).is_err());
+        assert!(!private.join("ctl").exists());
+    }
+
+    #[tokio::test]
+    async fn dropping_server_does_not_unlink_replacement_file() {
+        let root = TestRoot::new();
+        let (tx, _) = mpsc::channel(4);
+        let server = listen(&root.0, "test-run", &config(), &HashMap::new(), tx).unwrap();
+        let path = server.path.clone();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        drop(server);
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn existing_socket_is_never_replaced() {
+        let root = TestRoot::new();
+        let (tx, _) = mpsc::channel(4);
+        let dir = root.0.join("operator");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("ctl");
+        let listener = UnixListener::bind(&path).unwrap();
+        let inode = path.symlink_metadata().unwrap().ino();
+        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx.clone()).is_err());
+        drop(listener);
+        assert!(listen(&root.0, "test-run", &config(), &HashMap::new(), tx).is_err());
+        assert_eq!(path.symlink_metadata().unwrap().ino(), inode);
+    }
+}

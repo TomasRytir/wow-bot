@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod operator;
 use anyhow::{Context, Result, bail};
 use local_ip_address::local_ip;
 #[cfg(not(target_os = "macos"))]
@@ -355,6 +357,16 @@ async fn main() -> Result<()> {
         }
     });
 
+    #[cfg(unix)]
+    let _operator = operator::listen(
+        &app_paths.state,
+        &run_id,
+        &config,
+        &terminal_routes,
+        supervisor_tx.clone(),
+    )
+    .map_err(|e| tracing::warn!(%e,"local controls unavailable"))
+    .ok();
     let proxy = ProxyRuntimeConfig {
         auth_bind: config.proxy.auth_bind.clone(),
         world_bind: config.proxy.world_bind.clone(),

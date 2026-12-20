@@ -1,0 +1,124 @@
+# Local diagnostics with wowctl
+
+Build the CLI on macOS from the workspace. These commands do not start WoW
+Bot or connect to a realm.
+
+```sh
+cargo build -p wowctl --locked
+wowctl capabilities --json
+wowctl schema movement_step_rejected --json
+wowctl schema bot.snapshot --json
+```
+
+Use the executable from the Cargo target directory, or put it on your
+PATH. Use `--home /absolute/bot-data` if the workspace is not the current
+directory and `WOW_BOT_HOME` is not set.
+
+## Inspect a running supervisor
+
+```sh
+wowctl doctor --json
+wowctl bot list --json
+wowctl bot snapshot Test4 --include position,position_evidence,navigation,mission --json
+wowctl why Test4 --json
+wowctl navigation route Test4 --json
+wowctl navigation geometry Test4 --json
+wowctl movement progress Test4 --json
+wowctl debug errors Test4 --json
+```
+
+Select a bot by its configured bot ID or numeric lane. The supervisor must
+use a build with the operator endpoint. It listens on the owner-only Unix
+socket `state/operator/ctl` inside the bot data root. On macOS, use a
+short absolute data path if the operating system rejects the socket path.
+If a crash leaves the socket in place, verify that every supervisor for
+that root has stopped before removing that exact socket. Startup does not
+remove an existing socket.
+
+A snapshot is the latest published worker observation. Its age does not
+prove freshness of each observation. A reduced player position is not a
+server-confirmed position fix. The movement counters describe locally
+selected steps, not transmitted or observed progress. Geometry can be
+unavailable, and the route contains a bounded set of remaining waypoints.
+Use the evidence and freshness fields rather than assuming every field is
+known. Policy candidate traces are not available. The `why` command gives
+recorded scheduler and decision evidence, not an inferred explanation.
+
+## Read, follow, and wait
+
+```sh
+wowctl events query --bot Test4 --category navigation --since 60s --limit 200 --json
+wowctl events tail --bot Test4 --category navigation,movement-heartbeats --follow --timeout 60s --jsonl
+wowctl events wait --bot Test4 --type movement_step_rejected --timeout 30s --json
+wowctl events wait --bot Test4 --type movement_route_rejected --since 5s --timeout 30s --json
+wowctl events query --offline --lane 7 --run RUN_ID --type movement_step_rejected --json
+```
+
+`wait` looks for records timestamped at or after command initialization.
+Use `--since` for explicit lookback. Follow commands pin one run. Restart
+the command to select another run. An offline event query requires a numeric
+lane. It can select an older run only if records remain in the bounded
+scan window. Each lane has one replace-in-place snapshot, not a snapshot
+archive. A new run cannot recreate evidence that was not recorded.
+
+Audit data quality in the result or on stderr for streaming JSONL. A scan
+reads at most the latest 2 MiB per stream; an individual line is limited
+to 128 KiB. A retained query or capture includes at most 8 MiB of serialized records. Missing streams, sequence gaps, resets, partial lines and
+clipping are reported separately. A gap-free scan cannot prove zero
+producer drops. Snapshot `dropped_records` is the queue's drop count as
+of publication. Rejection records flush their stream on the writer thread
+without a later step. Publication remains asynchronous and best-effort
+when local storage fails or the diagnostic queue is full.
+
+## Control and configuration
+
+```sh
+wowctl bot pause Test4 --dry-run --json
+wowctl bot pause Test4 --json
+wowctl bot resume Test4 --json
+wowctl config effective --json
+wowctl config validate --config /absolute/synthetic-config.toml --json
+wowctl config diff --config /absolute/synthetic-config.toml --json
+```
+
+Control supports the existing pause, resume, auto, manual, quest start
+and mission cancel operations. Pause/resume only change the operator pause
+reason. A dry run resolves the target but does not dispatch. A queued
+acknowledgment is not proof of application. An unknown outcome can mean
+the request was applied; inspect state before retrying. The CLI does not
+start or stop worker processes or change runtime tuning.
+
+Config inspection does not rewrite the input. Use an already private TOML
+and roster. Validation lists known ignored setting keys without their
+values. Effective config and diff expose selected supervisor settings, not
+the complete roster, credentials or worker overrides.
+
+## Export and replay
+
+```sh
+wowctl debug bundle --offline --lane 7 --run RUN_ID --output shareable-debug --json
+wowctl navigation export --offline --lane 7 --run RUN_ID --format svg --output selected-steps.svg --json
+wowctl replay run --input local-rejection.json --data-root /absolute/local-map-data --json
+wowctl replay verify --input expected.json --candidate actual.json --json
+```
+
+The bundle is a metadata-only projection. It does not export free text,
+snapshots, coordinates, credentials, chat, or packet bodies. Local
+`events export`, navigation exports and snapshot output are different:
+they can contain private runtime observations. Do not share them as
+sanitized artifacts. Bundle and export commands refuse to overwrite an
+existing output. `debug capture` collects a bounded, timed CLI window. It
+is not an automatic background flight recorder.
+
+To run a fresh ground step, provide a local rejection JSON object with
+`from`, `destination`, `locomotion`, `maximum_step`, `acceptable_range`
+and `use_3d_arrival`. The data root must have local `maps/` and `mmaps/`.
+This check starts with a fresh controller. It does not recreate a
+previous route cursor, a realm session or authoritative arrival.
+`replay compare` and `replay verify` compare JSON results. No realm is
+required.
+
+Not yet available: automatic failure capture and disk retention profiles,
+full deterministic runtime replay, complete candidate scoring, confirmed
+movement-arrival metrics, process/performance distributions, runtime
+setting updates, Windows named pipes and MCP integration.

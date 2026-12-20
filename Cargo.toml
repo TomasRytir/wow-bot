@@ -13,6 +13,7 @@ members = [
     "crates/wow-infra",
     "apps/wow-supervisor",
     "apps/wow-worker",
+    "apps/wow-cli",
     "tools/world-knowledge-gen",
 ]
 

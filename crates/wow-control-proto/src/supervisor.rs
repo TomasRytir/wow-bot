@@ -39,3 +39,23 @@ pub enum WorkerEvent {
         generation: WorkerGeneration,
     },
 }
+
+/// One bounded JSON request per local connection. No gameplay packets or arbitrary chat.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorRequest {
+    pub version: u8,
+    pub operation: OperatorOperation,
+    pub selector: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorOperation {
+    Status,
+    Pause,
+    Resume,
+    Auto,
+    Manual,
+    Quest,
+    Clear,
+}

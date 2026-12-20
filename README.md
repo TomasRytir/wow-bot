@@ -39,7 +39,7 @@ To supply the runtime-data directory directly:
 cargo run -p wow-bot-supervisor -- --data-root /path/to/azerothcore/data
 ```
 
-The supervisor checks the upstream services, starts one worker per enabled account, and starts the proxy listeners. See [RUNNING.md](RUNNING.md) for setup options, connection behavior, and diagnostics.
+The supervisor checks the upstream services, starts one worker per enabled account, and starts the proxy listeners. See [RUNNING.md](RUNNING.md) for setup options, connection behavior, and diagnostics. See [wowctl](docs/WOWCTL.md) for local structured diagnostics, read-only inspection, and operator controls.
 
 ## Bot control
 

@@ -1,0 +1,693 @@
+//! Bounded incremental JSONL reader. Partial records remain unread until complete.
+use super::*;
+use std::{
+    collections::BTreeMap,
+    fs::{File, Metadata},
+    io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom},
+};
+use wow_domain::LaneId;
+use wow_infra::logging::structured::{DiagnosticStream, diagnostic_path};
+
+const WINDOW: u64 = 2 * 1024 * 1024;
+const LINE: u64 = 128 * 1024;
+// Include the event envelope, not just common sequence/timestamp suffixes.
+const ANCHOR: usize = 512;
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = Option<std::time::SystemTime>;
+
+fn identity(meta: &Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.created().ok()
+    }
+}
+
+#[derive(Default)]
+struct Cursor {
+    identity: Option<FileIdentity>,
+    offset: u64,
+    head: Vec<u8>,
+    anchor: Vec<u8>,
+    discarding: bool,
+    sequence: Option<(String, u64)>,
+}
+
+impl Cursor {
+    fn bytes_match(file: &mut File, offset: u64, expected: &[u8]) -> std::io::Result<bool> {
+        if expected.is_empty() {
+            return Ok(true);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = [0; ANCHOR];
+        match file.read_exact(&mut bytes[..expected.len()]) {
+            Ok(()) => Ok(&bytes[..expected.len()] == expected),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn anchor_matches(&self, file: &mut File) -> std::io::Result<bool> {
+        Ok(Self::bytes_match(file, 0, &self.head)?
+            && Self::bytes_match(file, self.offset - self.anchor.len() as u64, &self.anchor)?)
+    }
+
+    fn update_anchor(&mut self, reader: &mut BufReader<File>) -> std::io::Result<bool> {
+        let len = self.offset.min(ANCHOR as u64) as usize;
+        let update = (|| {
+            if self.head.len() < len {
+                self.head.resize(len, 0);
+                reader.seek(SeekFrom::Start(0))?;
+                reader.read_exact(&mut self.head)?;
+            }
+            self.anchor.resize(len, 0);
+            reader.seek(SeekFrom::Start(self.offset - len as u64))?;
+            reader.read_exact(&mut self.anchor)
+        })();
+        match update {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                *self = Self::default();
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct History {
+    cursors: BTreeMap<&'static str, Cursor>,
+    selection: Option<(u64, Option<String>)>,
+    pub malformed: u64,
+    pub gaps: u64,
+    pub truncated: bool,
+    oversized: u64,
+    resets: u64,
+    sequence_regressions: u64,
+    partial_streams: u8,
+    missing_streams: Vec<&'static str>,
+}
+
+impl History {
+    pub fn quality(&self) -> Value {
+        json!({
+            "malformed": self.malformed,
+            "oversized": self.oversized,
+            "sequence_gaps": self.gaps,
+            "sequence_regressions": self.sequence_regressions,
+            "window_truncated": self.truncated,
+            "file_resets": self.resets,
+            "partial_streams": self.partial_streams,
+            "missing_streams": self.missing_streams,
+            "producer_loss_known": false
+        })
+    }
+
+    pub fn read(&mut self, logs: &Path, lane: u64, run: Option<&str>) -> Result<Vec<Value>> {
+        if let Some((previous_lane, previous_run)) = &self.selection
+            && (*previous_lane != lane
+                || (previous_run.is_some() && previous_run.as_deref() != run))
+        {
+            *self = Self::default();
+        }
+        self.selection = Some((lane, run.map(str::to_owned)));
+        self.partial_streams = 0;
+        self.missing_streams.clear();
+        let mut events = Vec::new();
+        for stream in DiagnosticStream::WORKER
+            .into_iter()
+            .chain(DiagnosticStream::PROXY)
+        {
+            let name = stream.directory();
+            let path = diagnostic_path(logs, stream, LaneId(lane));
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.missing_streams.push(name);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let metadata = file.metadata()?;
+            let id = identity(&metadata);
+            let size = metadata.len();
+            let cursor = self.cursors.entry(name).or_default();
+            if cursor.identity.as_ref().is_some_and(|prior| prior != &id)
+                || cursor.offset > size
+                || !cursor.anchor_matches(&mut file)?
+            {
+                *cursor = Cursor::default();
+                self.resets += 1;
+            }
+            cursor.identity = Some(id);
+            let mut reader = BufReader::new(file);
+            if size - cursor.offset > WINDOW {
+                cursor.offset = size - WINDOW;
+                reader.seek(SeekFrom::Start(cursor.offset - 1))?;
+                let mut previous = [0];
+                reader.read_exact(&mut previous)?;
+                cursor.discarding = previous[0] != b'\n';
+                self.truncated = true;
+            }
+            reader.seek(SeekFrom::Start(cursor.offset))?;
+            let mut line = Vec::new();
+            while cursor.offset < size {
+                let limit = LINE.min(size - cursor.offset);
+                let mut chunk = (&mut reader).take(limit);
+                if cursor.discarding {
+                    // For a known oversized or clipped line, consume bounded chunks
+                    // until a newline. Never allocate its discarded bytes.
+                    let count = chunk.skip_until(b'\n')?;
+                    if count == 0 {
+                        break;
+                    }
+                    cursor.offset += count as u64;
+                    // skip_until does not tell us which delimiter ended the read.
+                    reader.seek(SeekFrom::Start(cursor.offset - 1))?;
+                    let mut previous = [0];
+                    reader.read_exact(&mut previous)?;
+                    cursor.discarding = previous[0] != b'\n';
+                    continue;
+                }
+                line.clear();
+                let count = chunk.read_until(b'\n', &mut line)? as u64;
+                if !line.ends_with(b"\n") {
+                    if count == LINE {
+                        self.oversized += 1;
+                        cursor.offset += count;
+                        cursor.discarding = true;
+                        continue;
+                    }
+                    self.partial_streams += u8::from(count > 0);
+                    break;
+                }
+                cursor.offset += count;
+                let Ok(mut v) = serde_json::from_slice::<Value>(&line) else {
+                    self.malformed += 1;
+                    continue;
+                };
+                let (Some(record_run), Some(seq), Some(_), Some(_)) = (
+                    v["run_id"].as_str(),
+                    v["sequence"].as_u64().filter(|s| *s != 0),
+                    v["unix_ms"].as_u64(),
+                    v["record_type"].as_str(),
+                ) else {
+                    self.malformed += 1;
+                    continue;
+                };
+                if v["format_version"] != 1 || v["lane"] != lane {
+                    self.malformed += 1;
+                    continue;
+                }
+                if run.is_some_and(|r| r != record_run) {
+                    continue;
+                }
+                match &mut cursor.sequence {
+                    Some((prior_run, prior)) if prior_run == record_run => {
+                        if seq <= *prior {
+                            self.sequence_regressions += 1;
+                        } else {
+                            self.gaps += seq - *prior - 1;
+                            *prior = seq;
+                        }
+                    }
+                    _ => cursor.sequence = Some((record_run.to_owned(), seq)),
+                }
+                v["stream"] = json!(name);
+                events.push(v);
+            }
+            if !cursor.update_anchor(&mut reader)? {
+                self.resets += 1;
+            }
+        }
+        events.sort_by_key(|e| e["unix_ms"].as_u64());
+        Ok(events)
+    }
+}
+
+// These levels classify evidence, not the runtime tracing subscriber's level.
+pub fn level(v: &Value) -> Option<&'static str> {
+    let kind = v["record_type"].as_str().unwrap_or_default();
+    if kind.contains("reject")
+        || kind.contains("fail")
+        || v["success"] == false
+        || v["accepted"] == false
+        || (kind == "action_decision" && v["result"] == "Rejected")
+    {
+        Some("error")
+    } else if [
+        "disconnect",
+        "timeout",
+        "stalled",
+        "discarded",
+        "deadline_exceeded",
+    ]
+    .iter()
+    .any(|part| kind.contains(part))
+        || v["connected"] == false
+    {
+        Some("warning")
+    } else {
+        None
+    }
+}
+
+pub fn failure(v: &Value) -> bool {
+    level(v).is_some()
+}
+
+pub fn summary(rows: &[Value]) -> Value {
+    let mut counts = BTreeMap::new();
+    let mut distance = 0.0;
+    let mut first = None;
+    let mut last = None;
+    let mut rejected = 0;
+    for v in rows {
+        let kind = v["record_type"].as_str().unwrap_or_default();
+        *counts.entry(kind).or_insert(0usize) += 1;
+        if kind == "movement_step_rejected" {
+            rejected += 1
+        }
+        if kind == "movement_step_selected" {
+            let from = serde_json::from_value::<wow_domain::Vec3>(v["from"].clone());
+            let to = serde_json::from_value::<wow_domain::Vec3>(v["to"].clone());
+            if let (Ok(a), Ok(b)) = (from, to) {
+                first.get_or_insert(a);
+                last = Some(b);
+                distance += a.distance(b);
+            }
+        }
+    }
+    let net = first.zip(last).map(|(a, b)| a.distance(b));
+    let mut findings = Vec::new();
+    if rejected >= 3 {
+        findings.push("NAV_REPEATED_REJECTION")
+    }
+    if distance > 20. && net.is_some_and(|d| d < distance * 0.1) {
+        findings.push("LOW_NET_DISPLACEMENT")
+    }
+    json!({"counts":counts,"selected_distance_yards":distance,"selected_net_yards":net,"findings":findings,"last_failure":rows.iter().rev().find(|v|failure(v))})
+}
+
+pub fn navigation_evidence(rows: &[Value], active_movement: Option<u64>) -> Value {
+    use wow_infra::logging::structured::{MOVEMENT_ROUTE_REJECTED, MOVEMENT_STEP_REJECTED};
+
+    let relevant =
+        |v: &&Value| active_movement.is_none_or(|id| v["movement_id"].as_u64() == Some(id));
+    let latest_navigation = rows.iter().rev().filter(relevant).find(|v| {
+        matches!(
+            v["record_type"].as_str(),
+            Some(
+                MOVEMENT_STEP_REJECTED
+                    | MOVEMENT_ROUTE_REJECTED
+                    | "movement_step_selected"
+                    | "movement_route_installed"
+            )
+        )
+    });
+    let last_progress = rows
+        .iter()
+        .rev()
+        .filter(relevant)
+        .find(|v| v["record_type"] == "movement_progress");
+    let last_rejection = rows.iter().rev().filter(relevant).find(|v| {
+        matches!(
+            v["record_type"].as_str(),
+            Some(MOVEMENT_STEP_REJECTED | MOVEMENT_ROUTE_REJECTED)
+        )
+    });
+    let describe = |v: &Value| {
+        json!({
+            "type":v["record_type"],"seq":v["sequence"],"stream":v["stream"],
+            "unix_ms":v["unix_ms"],"movement_id":v["movement_id"],"reason":v["reason"],
+        })
+    };
+    let outcome = latest_navigation
+        .and_then(|v| v["record_type"].as_str())
+        .map(|kind| match kind {
+            MOVEMENT_STEP_REJECTED | MOVEMENT_ROUTE_REJECTED => "rejection_recorded",
+            _ => "later_local_plan_or_step_recorded",
+        })
+        .unwrap_or("no_navigation_outcome_recorded");
+    json!({
+        "scope": if active_movement.is_some() { "active_movement" } else { "recent_history" },
+        "outcome":outcome, "latest_navigation":latest_navigation.map(describe),
+        "last_rejection":last_rejection.map(describe),
+        "last_progress_record":last_progress.map(|v| json!({
+            "source":v["source"],"unix_ms":v["unix_ms"],"remaining_yards":v["remaining"],
+            "sequence":v["sequence"],"stream":v["stream"],"revision":v["revision"],
+        })),
+        "arrival_confirmed":null,
+    })
+}
+
+/// Export only fixed schema tags, event timing, lane-local counters and known
+/// navigation reason codes. Never forward arbitrary text or nested payloads,
+/// even when a future producer adds fields to an existing record type.
+pub fn shareable_record(record: &Value) -> Value {
+    let kind = record["record_type"].as_str().and_then(|value| {
+        SHAREABLE_EVENT_TYPES
+            .iter()
+            .copied()
+            .find(|&known| known == value)
+    });
+    let stream = record["stream"].as_str().and_then(|value| {
+        DiagnosticStream::WORKER
+            .into_iter()
+            .chain(DiagnosticStream::PROXY)
+            .map(DiagnosticStream::directory)
+            .find(|&known| known == value)
+    });
+    let mut projection = json!({
+        "format_version": 1,
+        "type": kind.unwrap_or("other"),
+        "stream": stream,
+        "unix_ms": record["unix_ms"].as_u64(),
+        "sequence": record["sequence"].as_u64(),
+        "lane": record["lane"].as_u64(),
+        "failure": failure(record),
+    });
+    if stream == Some("navigation")
+        && matches!(
+            kind,
+            Some("movement_step_rejected" | "movement_route_rejected")
+        )
+    {
+        projection["reason_code"] = json!(record["reason"].as_str().and_then(reason_code));
+        projection["attempt"] = json!(record["attempt"].as_u64());
+        projection["movement_id"] = json!(record["movement_id"].as_u64());
+    }
+    projection
+}
+
+const SHAREABLE_EVENT_TYPES: &[&str] = &[
+    "action_decision",
+    "action_rejected",
+    "action_transport_result",
+    "activation_stage_changed",
+    "authoritative_state_changed",
+    "bot_movement_command",
+    "bot_movement_resumed",
+    "bot_stop_movement_command",
+    "control_connect_failed",
+    "control_connected",
+    "control_connection_closed",
+    "mission_installed",
+    "movement_fence_changed",
+    "movement_progress",
+    "movement_progress_stalled",
+    "movement_route_admission_deferred",
+    "movement_route_deadline_exceeded",
+    "movement_route_discarded_stale",
+    "movement_route_installed",
+    "movement_route_rejected",
+    "movement_step_rejected",
+    "movement_step_selected",
+    "ownership_changed",
+    "ownership_published",
+    "pause_reasons_changed",
+    "player_attached",
+    "player_detached",
+    "player_movement_takeover",
+    "scheduler_waiting",
+    "session_state_published",
+    "session_state_received",
+    "upstream_connection_changed",
+    "worker_action_transport",
+    "world_authority_changed",
+];
+
+fn reason_code(reason: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "InvalidCoordinate",
+        "MissingNavigationData",
+        "EmptyRoute",
+        "RouteCursorMissing",
+        "VerticalOnlyMovement",
+        "ProjectionTooFar",
+        "MissingRouteSurface",
+        "NonGroundSurface",
+        "LocalGeometryUnavailable",
+        "LocalGeometryBlocked",
+        "LocalGeometryUnknown",
+        "LocalGeometryStale",
+        "FloorDiscontinuity",
+        "RetryExhausted",
+        "RoutePlannerBusy",
+        "RoutePlanningCancelled",
+        "RoutePlanningDeadlineExceeded",
+    ];
+    if let Some(&code) = CODES.iter().find(|&&code| reason == code) {
+        return Some(code);
+    }
+    let detour = reason.strip_prefix("Detour(")?;
+    const DETOUR_CODES: &[&str] = &[
+        "NoRoute",
+        "NoNearbyPolygon",
+        "Disconnected",
+        "SearchLimit",
+        "StartSurfaceMismatch",
+        "WorkerUnavailable",
+        "DeadlineExceeded",
+        "Cancelled",
+        "Superseded",
+        "Deferred",
+    ];
+    DETOUR_CODES.iter().copied().find(|&code| {
+        detour
+            .strip_prefix(code)
+            .is_some_and(|rest| rest == ")" || rest.starts_with(" {"))
+    })
+}
+
+pub fn shareable_summary(rows: &[Value]) -> Value {
+    let mut counts = BTreeMap::new();
+    let mut last_failure = Value::Null;
+    for row in rows {
+        let record = shareable_record(row);
+        let kind = record["type"]
+            .as_str()
+            .expect("projection assigns a type string")
+            .to_owned();
+        *counts.entry(kind).or_insert(0usize) += 1;
+        if record["failure"] == true {
+            last_failure = record;
+        }
+    }
+    json!({"counts": counts, "last_failure": last_failure})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture {
+        root: PathBuf,
+        path: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("wowctl-history-{}-{unique}", std::process::id(),));
+            let path = diagnostic_path(&root, DiagnosticStream::Navigation, LaneId(2));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            Self { root, path }
+        }
+
+        fn append(&self, contents: &[u8]) {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .unwrap()
+                .write_all(contents)
+                .unwrap();
+        }
+
+        fn event(&self, run: &str, seq: u64, kind: &str) {
+            let content = row(run, seq, kind).to_string();
+            self.append(format!("{content}\n").as_bytes());
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn row(run: &str, seq: u64, kind: &str) -> Value {
+        json!({
+            "format_version": 1,
+            "run_id": run,
+            "record_type": kind,
+            "unix_ms": seq * 10,
+            "sequence": seq,
+            "lane": 2,
+        })
+    }
+
+    #[test]
+    fn partial_record_is_visible_only_after_newline_and_only_once() {
+        let fixture = Fixture::new();
+        fixture.event("test", 1, "movement_step_selected");
+        let pending = row("test", 2, "movement_step_rejected").to_string();
+        let half = pending.len() / 2;
+        fixture.append(&pending.as_bytes()[..half]);
+
+        let mut history = History::default();
+        assert_eq!(
+            history.read(&fixture.root, 2, Some("test")).unwrap().len(),
+            1
+        );
+        assert_eq!(history.quality()["partial_streams"], 1);
+
+        fixture.append(&pending.as_bytes()[half..]);
+        assert!(
+            history
+                .read(&fixture.root, 2, Some("test"))
+                .unwrap()
+                .is_empty()
+        );
+        fixture.append(b"\n");
+        let events = history.read(&fixture.root, 2, Some("test")).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["record_type"], "movement_step_rejected");
+        assert_eq!(history.quality()["partial_streams"], 0);
+        assert!(
+            history
+                .read(&fixture.root, 2, Some("test"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn oversized_record_recovers_without_parsing_the_suffix_as_an_event() {
+        let fixture = Fixture::new();
+        fixture.event("test", 1, "movement_step_selected");
+        fixture.append(&vec![b'x'; LINE as usize + 4]);
+        let mut history = History::default();
+        assert_eq!(
+            history.read(&fixture.root, 2, Some("test")).unwrap().len(),
+            1
+        );
+        fixture.event("test", 2, "movement_step_selected"); // suffix of the oversized line
+        fixture.event("test", 3, "movement_step_rejected");
+        let events = history.read(&fixture.root, 2, Some("test")).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["sequence"], 3);
+        assert_eq!(history.quality()["oversized"], 1);
+        assert_eq!(history.quality()["sequence_gaps"], 1);
+    }
+
+    #[test]
+    fn replacement_and_same_file_rewrite_reset_the_cursor() {
+        let fixture = Fixture::new();
+        fixture.event("a", 1, "movement_step_selected");
+        let mut history = History::default();
+        assert_eq!(history.read(&fixture.root, 2, None).unwrap().len(), 1);
+
+        fs::rename(&fixture.path, fixture.path.with_extension("rotated")).unwrap();
+        fixture.event("b", 1, "movement_step_rejected");
+        let rows = history.read(&fixture.root, 2, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["run_id"], "b");
+
+        fs::write(&fixture.path, b"").unwrap();
+        fixture.event("c", 1, "movement_step_rejected");
+        fixture.event("c", 2, "movement_step_selected");
+        let rows = history.read(&fixture.root, 2, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["run_id"], "c");
+        assert_eq!(history.quality()["file_resets"], 2);
+        assert_eq!(history.quality()["sequence_gaps"], 0);
+    }
+
+    #[test]
+    fn explanation_does_not_turn_a_prior_or_unrelated_rejection_into_a_current_cause() {
+        let rows = [
+            json!({"movement_id":7,"record_type":"movement_step_rejected","reason":"NoRoute"}),
+            json!({"movement_id":7,"record_type":"movement_step_selected"}),
+            json!({"movement_id":8,"record_type":"movement_route_rejected","reason":"NoRoute"}),
+        ];
+        let active = navigation_evidence(&rows, Some(7));
+        assert_eq!(active["outcome"], "later_local_plan_or_step_recorded");
+        assert_eq!(active["last_rejection"]["movement_id"], 7);
+        assert!(active["arrival_confirmed"].is_null());
+        let empty = navigation_evidence(&rows, Some(9));
+        assert_eq!(empty["outcome"], "no_navigation_outcome_recorded");
+        assert!(empty["last_rejection"].is_null());
+    }
+
+    #[test]
+    fn filter_changes_and_out_of_order_sequences_do_not_count_fake_gaps() {
+        let fixture = Fixture::new();
+        fixture.event("test", 1, "movement_step_selected");
+        fixture.event("other", 52, "movement_step_selected");
+        fixture.event("test", 3, "movement_step_selected");
+        fixture.event("test", 2, "movement_step_selected");
+        fixture.event("test", 4, "movement_step_selected");
+        fixture.append(b"invalid json\n");
+
+        let mut history = History::default();
+        assert_eq!(
+            history.read(&fixture.root, 2, Some("test")).unwrap().len(),
+            4
+        );
+        assert_eq!(history.quality()["sequence_gaps"], 1);
+        assert_eq!(history.quality()["sequence_regressions"], 1);
+        assert_eq!(history.quality()["malformed"], 1);
+        assert_eq!(history.quality()["producer_loss_known"], false);
+
+        let other = history.read(&fixture.root, 2, Some("other")).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0]["run_id"], "other");
+        assert_eq!(history.quality()["sequence_gaps"], 0);
+        assert_eq!(history.quality()["sequence_regressions"], 0);
+    }
+
+    #[test]
+    fn initial_scan_is_bounded_and_identifies_clipped_history() {
+        let fixture = Fixture::new();
+        fixture.append(&vec![b'x'; WINDOW as usize + 8]);
+        fixture.append(b"\n");
+        fixture.event("test", 11, "movement_step_rejected");
+        let mut history = History::default();
+        let rows = history.read(&fixture.root, 2, Some("test")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sequence"], 11);
+        assert_eq!(history.quality()["window_truncated"], true);
+        assert_eq!(history.quality()["sequence_gaps"], 0);
+    }
+
+    #[test]
+    fn shareable_output_drops_raw_fields_free_text_and_unknown_tags() {
+        let mut record = row("private-run-name", 1, "movement_route_rejected");
+        record["stream"] = json!("navigation");
+        record["reason"] = json!("Detour(NoRoute { detail: \"private machine path\" })");
+        record["payload"] = json!({"account": "synthetic-account", "coords": [80, 90]});
+        let exported = shareable_record(&record);
+        assert_eq!(exported["reason_code"], "NoRoute");
+        assert_eq!(exported["type"], "movement_route_rejected");
+        assert!(exported.get("run_id").is_none());
+        assert!(exported.get("payload").is_none());
+        record["record_type"] = json!("unknown-rejection-private-account");
+        record["stream"] = json!("custom/private/path");
+        let report = shareable_summary(&[record]);
+        assert_eq!(report["counts"]["other"], 1);
+        assert!(!report.to_string().contains("private"));
+    }
+}
